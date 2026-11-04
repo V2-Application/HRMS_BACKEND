@@ -458,6 +458,93 @@ SELECT CId, ISNULL(Bytes, 0) AS Bytes FROM latest WHERE rn = 1;";
         return $"Applicant_Resumes_{scope}_part{part:00}{of}.zip";
     }
 
+    /// <inheritdoc />
+    public async Task LogDownloadAsync(
+        JwtLoginDetailDto loginDetail,
+        ResumeZipPartResult result,
+        int statusId,
+        string searchTerm,
+        DateTime? fromDate,
+        DateTime? toDate,
+        bool allDates,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default)
+    {
+        // Audit must never cost the caller their download, so every failure here is
+        // swallowed after being logged -- including the table simply not existing yet,
+        // which is the state on any environment where the DDL has not been applied.
+        try
+        {
+            long.TryParse(loginDetail?.EmployeeId, out var employeeId);
+
+            // Ecode and name are denormalised into the audit row: it has to still name the
+            // person years later, even if the employee record is edited or deactivated.
+            var who = employeeId > 0
+                ? await _context.tblEmployees.AsNoTracking()
+                    .Where(e => e.EmployeeId == employeeId)
+                    .Select(e => new { e.Ecode, Name = e.FULL_NAME })
+                    .FirstOrDefaultAsync(ct)
+                : null;
+
+            const string sql = @"
+INSERT INTO dbo.tblApplicantResumeDownloadLog
+      (DownloadedOn, EmployeeId, Ecode, EmployeeName, RoleName,
+       PartNumber, PartCount, FilesWritten, FilesMissing, BytesWritten, ZipFileName,
+       FilterFromDate, FilterToDate, FilterAllDates, FilterStatusId, FilterSearch,
+       IpAddress, UserAgent)
+VALUES (GETDATE(), @EmployeeId, @Ecode, @EmployeeName, @RoleName,
+        @PartNumber, @PartCount, @FilesWritten, @FilesMissing, @BytesWritten, @ZipFileName,
+        @FilterFromDate, @FilterToDate, @FilterAllDates, @FilterStatusId, @FilterSearch,
+        @IpAddress, @UserAgent);";
+
+            await using var conn = new SqlConnection(_context.Database.GetConnectionString());
+            await conn.OpenAsync(ct);
+            await using var cmd = new SqlCommand(sql, conn) { CommandTimeout = 30 };
+
+            void P(string name, SqlDbType type, int size, object? value)
+                => cmd.Parameters.Add(new SqlParameter(name, type, size) { Value = value ?? DBNull.Value });
+
+            cmd.Parameters.Add(new SqlParameter("@EmployeeId", SqlDbType.BigInt)
+                { Value = employeeId > 0 ? employeeId : DBNull.Value });
+            P("@Ecode",        SqlDbType.VarChar,  20,  Trim(who?.Ecode, 20));
+            P("@EmployeeName", SqlDbType.NVarChar, 100, Trim(who?.Name, 100));
+            P("@RoleName",     SqlDbType.NVarChar, 100, Trim(loginDetail?.role, 100));
+
+            cmd.Parameters.Add(new SqlParameter("@PartNumber",   SqlDbType.Int)    { Value = result.partNumber });
+            cmd.Parameters.Add(new SqlParameter("@PartCount",    SqlDbType.Int)    { Value = result.partCount });
+            cmd.Parameters.Add(new SqlParameter("@FilesWritten", SqlDbType.Int)    { Value = result.filesWritten });
+            cmd.Parameters.Add(new SqlParameter("@FilesMissing", SqlDbType.Int)    { Value = result.filesMissingOnDisk });
+            cmd.Parameters.Add(new SqlParameter("@BytesWritten", SqlDbType.BigInt) { Value = result.bytesWritten });
+            P("@ZipFileName", SqlDbType.NVarChar, 260, Trim(result.fileName, 260));
+
+            cmd.Parameters.Add(new SqlParameter("@FilterFromDate", SqlDbType.Date)
+                { Value = fromDate.HasValue ? fromDate.Value.Date : DBNull.Value });
+            cmd.Parameters.Add(new SqlParameter("@FilterToDate", SqlDbType.Date)
+                { Value = toDate.HasValue ? toDate.Value.Date : DBNull.Value });
+            cmd.Parameters.Add(new SqlParameter("@FilterAllDates", SqlDbType.Bit)  { Value = allDates });
+            cmd.Parameters.Add(new SqlParameter("@FilterStatusId", SqlDbType.Int)  { Value = statusId });
+            P("@FilterSearch", SqlDbType.NVarChar, 200, Trim(searchTerm, 200));
+
+            P("@IpAddress", SqlDbType.VarChar,  64,  Trim(ipAddress, 64));
+            P("@UserAgent", SqlDbType.NVarChar, 512, Trim(userAgent, 512));
+
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Resume download audit failed for part {Part} (download itself was unaffected).",
+                result?.partNumber);
+        }
+    }
+
+    /// <summary>Null/blank -> null, otherwise cut to the column width so a long User-Agent
+    /// or search term can never fail the INSERT and lose the audit row.</summary>
+    private static string? Trim(string? value, int max)
+        => string.IsNullOrWhiteSpace(value) ? null
+         : value.Length <= max ? value
+         : value[..max];
+
     private static string FormatSize(long bytes)
     {
         if (bytes <= 0) return "0 MB";

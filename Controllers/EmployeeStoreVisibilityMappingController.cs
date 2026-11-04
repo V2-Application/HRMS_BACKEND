@@ -31,6 +31,7 @@ namespace HRMSAPI.Controllers
         /// authentication. Keep the data minimal (ECode + StCodes only).
         /// </summary>
         [AllowAnonymous]
+        [RequireLoginOrApiKey]   // 19-Oct-2026: the AI integration now sends X-Api-Key: <IntegrationApiKey>
         [HttpGet("GetAllEmployeeStoresPublic")]
         public async Task<IActionResult> GetAllEmployeeStoresPublic()
         {

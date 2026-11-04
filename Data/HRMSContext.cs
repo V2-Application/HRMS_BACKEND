@@ -5595,7 +5595,12 @@ public partial class HRMSContext : DbContext
                 .HasName("PK__RBACNode__3214EC07FB518392")
                 .HasAnnotation("SqlServer:FillFactor", 90);
 
-            entity.ToTable("RBACNode");
+            // trg_RBACNode_History (DatabaseScripts/Create_tblRBACChangeHistory_20261005.sql)
+            // writes the RBAC change history. EF's default save uses OUTPUT without
+            // INTO, which SQL Server rejects on a table with a trigger (error 334),
+            // so declaring it here is what keeps the RBAC panel's save working.
+            // Harmless on a server where the trigger does not exist yet.
+            entity.ToTable("RBACNode", tb => tb.HasTrigger("trg_RBACNode_History"));
 
             entity.HasIndex(e => new { e.RoleId, e.NodeType, e.RefId }, "UQ_RBACNode_RoleId_RefId")
                 .IsUnique()

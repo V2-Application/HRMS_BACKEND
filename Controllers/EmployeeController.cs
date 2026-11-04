@@ -59,7 +59,8 @@ namespace HRMSAPI.Controllers
             }
         }
         [HttpGet("GetActiveEmployeesWithStoreFlag")]
-        [AllowAnonymous]
+        [AllowAnonymous]   // keeps the class-level [Authorize] off; access is enforced by the filter below
+        [RequireLoginOrApiKey(EmployeeDataAccess.EmployeesMasterPage)]   // was fully anonymous until 19-Oct-2026
         public async Task<IActionResult> GetActiveEmployeesWithStoreFlag()
         {
             var data = await (from e in _context.tblEmployees
@@ -235,6 +236,66 @@ WHERE l.rn = 1";
             return result;
         }
 
+        // Spouse name + Family Member Detail rows per employee, for the export. Same rows the
+        // profile shows: tblFamily.CID = CandidateId (or EmployeeId when there is none), active and
+        // not deleted. Read-only.
+        private sealed class FamilyExportInfo
+        {
+            public string? SpouseName;
+            public DateTime? FatherDob, MotherDob, SpouseDob;
+            public List<(string Name, string Relation, DateTime? Dob)> Children = new();
+        }
+
+        private async Task<Dictionary<string, FamilyExportInfo>> GetFamilyExportMapByEcode(System.Data.Common.DbConnection conn)
+        {
+            var result = new Dictionary<string, FamilyExportInfo>(StringComparer.OrdinalIgnoreCase);
+            var placeholders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "NA", "N/A", "N.A.", "NONE", "NIL", "-", "NULL" };
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                SELECT e.Ecode, e.[Husband Name] AS SpouseName,
+                       f.ID AS FamilyId, f.[Family Member Name] AS MemberName, f.Relation, f.DOB
+                FROM dbo.tblEmployee e
+                LEFT JOIN dbo.tblFamily f
+                       ON f.CID = CASE WHEN e.CandidateId > 0 THEN e.CandidateId ELSE e.EmployeeId END
+                      AND f.IsActive = 1 AND f.IsDeleted = 0
+                WHERE e.Ecode IS NOT NULL
+                ORDER BY e.Ecode, f.ID";
+            cmd.CommandTimeout = 0;
+
+            using var rdr = await cmd.ExecuteReaderAsync();
+            while (await rdr.ReadAsync())
+            {
+                var ec = (rdr["Ecode"] as string)?.Trim();
+                if (string.IsNullOrWhiteSpace(ec)) continue;
+                if (!result.TryGetValue(ec, out var info))
+                {
+                    info = new FamilyExportInfo();
+                    var sp = (rdr["SpouseName"] as string)?.Trim();
+                    info.SpouseName = string.IsNullOrEmpty(sp) || placeholders.Contains(sp) ? null : sp;
+                    result[ec] = info;
+                }
+                if (rdr["FamilyId"] == DBNull.Value) continue;
+
+                var name = (rdr["MemberName"] as string)?.Trim() ?? "";
+                var rel = ((rdr["Relation"] as string) ?? "").Trim();
+                DateTime? dob = rdr["DOB"] == DBNull.Value ? null : (DateTime)rdr["DOB"];
+                switch (rel.ToLowerInvariant())
+                {
+                    case "father": info.FatherDob ??= dob; break;
+                    case "mother": info.MotherDob ??= dob; break;
+                    case "spouse": case "wife": case "husband":
+                        info.SpouseDob ??= dob;
+                        if (info.SpouseName == null && name.Length > 0 && !placeholders.Contains(name)) info.SpouseName = name;
+                        break;
+                    case "son": case "daughter": case "child":
+                        info.Children.Add((name, char.ToUpperInvariant(rel[0]) + rel.Substring(1).ToLowerInvariant(), dob));
+                        break;
+                }
+            }
+            return result;
+        }
+
         private async Task<Dictionary<string, (string? n1, string? n2, string? n3)>> GetSubDeptNameMapByEcode(System.Data.Common.DbConnection conn)
         {
             var result = new Dictionary<string, (string?, string?, string?)>(StringComparer.OrdinalIgnoreCase);
@@ -337,7 +398,11 @@ WHERE l.rn = 1;";
         {
             using var command = conn.CreateCommand();
             //command.CommandText = "GetEmployeeDetailsforexcel";
-            command.CommandText = "GetEmployeeDetailsforexcel_Ishu";
+            // _new_1: shows the LATEST attachment (the old proc's MAX(Attachment) sorted the
+            // file path alphabetically, and paths start ddMMyyyy, so a newer file could lose)
+            // and adds the NOC certificate columns. The previous proc is left in place
+            // untouched, so reverting is a one-word change.
+            command.CommandText = "GetEmployeeDetailsforexcel_Ishu_new_1";
             command.CommandType = CommandType.StoredProcedure;
             command.CommandTimeout = 600; // 10 min — full-tenant pulls can take minutes
 
@@ -373,10 +438,11 @@ WHERE l.rn = 1;";
                 await using var subDeptConn = new SqlConnection(connStr);
                 await using var punchConn = new SqlConnection(connStr);
                 await using var roleConn = new SqlConnection(connStr);
+                await using var familyConn = new SqlConnection(connStr);
 
                 await Task.WhenAll(
                     mainConn.OpenAsync(), approverConn.OpenAsync(), detailsConn.OpenAsync(),
-                    subDeptConn.OpenAsync(), punchConn.OpenAsync(), roleConn.OpenAsync());
+                    subDeptConn.OpenAsync(), punchConn.OpenAsync(), roleConn.OpenAsync(), familyConn.OpenAsync());
 
                 var dataTableTask = LoadEmployeeExcelDataTableAsync(mainConn, isActive, allEmployee, companyId);
                 var approverMapTask = GetResignationApproverMap(approverConn);
@@ -384,8 +450,9 @@ WHERE l.rn = 1;";
                 var subDeptMapTask = GetSubDeptNameMapByEcode(subDeptConn);
                 var punchLocationMapTask = GetLastPunchLocationMap(punchConn);
                 var hrRoleNameMapTask = GetEmployeeHrRoleNameMapByEcode(roleConn);
+                var familyMapTask = GetFamilyExportMapByEcode(familyConn);
 
-                await Task.WhenAll(dataTableTask, approverMapTask, resignationDetailsMapTask, subDeptMapTask, punchLocationMapTask, hrRoleNameMapTask);
+                await Task.WhenAll(dataTableTask, approverMapTask, resignationDetailsMapTask, subDeptMapTask, punchLocationMapTask, hrRoleNameMapTask, familyMapTask);
 
                 var dataTable = dataTableTask.Result;
                 var approverMap = approverMapTask.Result;
@@ -393,6 +460,7 @@ WHERE l.rn = 1;";
                 var subDeptMap = subDeptMapTask.Result;
                 var punchLocationMap = punchLocationMapTask.Result;
                 var hrRoleNameMap = hrRoleNameMapTask.Result;
+                var familyMap = familyMapTask.Result;
 
                 // Always show Bank Name / IFSC Code / PAN No. in UPPERCASE in the export.
                 foreach (var colName in new[] { "Name of Bank", "IFSC Code", "PAN No." })
@@ -489,6 +557,66 @@ WHERE l.rn = 1;";
                     {
                         dataTable.Columns["Role"].SetOrdinal(
                             Math.Min(desgCol.Ordinal + 1, dataTable.Columns.Count - 1));
+                    }
+                }
+
+                // Spouse / children from the profile's Personal tab (read-only side query, fetched
+                // above). Adds "Spouse Name", "Number of Children" and "Child N Name / Relation / DOB"
+                // right after "Marital Status", and fills the proc's FATHER / MOTHER / SPOUSE DOB
+                // columns (which it always returns as 'NA') from Family Member Detail.
+                if (ecodeColumn != null)
+                {
+                    const string fmt = "dd-MM-yyyy";
+                    int maxKids = Math.Min(6, familyMap.Values.Select(f => f.Children.Count).DefaultIfEmpty(0).Max());
+                    var newCols = new List<string> { "Spouse Name", "Number of Children" };
+                    for (int k = 1; k <= maxKids; k++)
+                        newCols.AddRange(new[] { $"Child {k} Name", $"Child {k} Relation", $"Child {k} DOB" });
+                    foreach (var c in newCols)
+                        if (!dataTable.Columns.Contains(c)) dataTable.Columns.Add(c, typeof(string));
+
+                    // DataTable.Load marks proc columns ReadOnly; only text columns can take a formatted date
+                    var dobCols = new[] { ("FATHER DOB", 0), ("MOTHER DOB", 1), ("SPOUSE DOB", 2) }
+                        .Where(x => dataTable.Columns.Contains(x.Item1) && dataTable.Columns[x.Item1].DataType == typeof(string))
+                        .ToList();
+                    // the proc returns these as the literal 'NA', so the column is sized to 2 characters
+                    foreach (var (col, _) in dobCols) { dataTable.Columns[col].ReadOnly = false; dataTable.Columns[col].MaxLength = -1; }
+                    var maritalStatusCol = dataTable.Columns.Cast<DataColumn>()
+                        .FirstOrDefault(c => c.ColumnName.Equals("Marital Status", StringComparison.OrdinalIgnoreCase));
+
+                    foreach (DataRow row in dataTable.Rows)
+                    {
+                        var ec = row[ecodeColumn]?.ToString()?.Trim();
+                        if (string.IsNullOrEmpty(ec) || !familyMap.TryGetValue(ec, out var fam)) continue;
+
+                        // like the profile form: spouse details only for Married (hidden when Unmarried / Divorced)
+                        var married = maritalStatusCol != null &&
+                            string.Equals(row[maritalStatusCol]?.ToString()?.Trim(), "MARRIED", StringComparison.OrdinalIgnoreCase);
+                        row["Spouse Name"] = married ? (object?)fam.SpouseName ?? DBNull.Value : DBNull.Value;
+                        row["Number of Children"] = fam.Children.Count.ToString();
+                        for (int k = 0; k < Math.Min(maxKids, fam.Children.Count); k++)
+                        {
+                            var ch = fam.Children[k];
+                            row[$"Child {k + 1} Name"] = ch.Name;
+                            row[$"Child {k + 1} Relation"] = ch.Relation;
+                            row[$"Child {k + 1} DOB"] = ch.Dob?.ToString(fmt) ?? (object)DBNull.Value;
+                        }
+                        foreach (var (col, which) in dobCols)
+                        {
+                            if (which == 2 && !married) continue;
+                            var current = row[col]?.ToString();
+                            if (!string.IsNullOrWhiteSpace(current) && current != "NA") continue; // keep a real value
+                            var d = which == 0 ? fam.FatherDob : which == 1 ? fam.MotherDob : fam.SpouseDob;
+                            if (d.HasValue) row[col] = d.Value.ToString(fmt);
+                        }
+                    }
+
+                    var maritalCol = dataTable.Columns.Cast<DataColumn>()
+                        .FirstOrDefault(c => c.ColumnName.Equals("Marital Status", StringComparison.OrdinalIgnoreCase));
+                    if (maritalCol != null)
+                    {
+                        int at = maritalCol.Ordinal;
+                        foreach (var c in newCols)
+                            dataTable.Columns[c].SetOrdinal(Math.Min(++at, dataTable.Columns.Count - 1));
                     }
                 }
 
@@ -718,6 +846,11 @@ WHERE l.rn = 1;";
         [HttpGet("{id}")]
         public async Task<IActionResult> GetEmployeeById(long id)
         {
+            // Full record (PAN / Aadhaar / bank): self, or Employees Master page + inside the
+            // caller's scope (19-Oct-2026, see Extension/EmployeeDataAccess.cs).
+            if (!await EmployeeDataAccess.CanReadEmployeeAsync(_context.Database.GetConnectionString()!, User, id))
+                return StatusCode(403, new { success = false, message = "You do not have access to this employee's record." });
+
             var (success, employee, message) = await _uow.GetEmployeeByIdAsync(id);
             if (success)
             {
@@ -858,7 +991,8 @@ WHERE l.rn = 1;";
                     await connection.OpenAsync();
                     using (var command = connection.CreateCommand())
                     {
-                        command.CommandText = "GetEmployeeDetailsforexcel_Ishu";
+                        // _new_1: latest attachment + NOC columns (see LoadEmployeeExcelDataTableAsync).
+                        command.CommandText = "GetEmployeeDetailsforexcel_Ishu_new_1";
                         command.CommandType = CommandType.StoredProcedure;
                         command.CommandTimeout = 600; // 10 min — full-tenant pulls can take minutes
 

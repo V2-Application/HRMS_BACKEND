@@ -793,7 +793,7 @@ WHERE w.IsActive = 1 AND CAST(w.AccessDate AS date) = CAST(@d AS date)
                     .Join(_context.tblEmployees,
                         r => r.EmployeeId,
                         e => e.EmployeeId,
-                        (r, e) => new { Request = r, Ecode = e.Ecode })
+                        (r, e) => new { Request = r, Ecode = e.Ecode, ReportHeadEcode = e.ReportHeadEcode })
                     .FirstOrDefaultAsync(x => x.Request.AttendanceRequestId == requestId);
 
                 if (wrapper == null)
@@ -816,7 +816,18 @@ WHERE w.IsActive = 1 AND CAST(w.AccessDate AS date) = CAST(@d AS date)
                 var isCallerHr = roleLower == "it superadmin";
                 var isCallerRegularizeHr = roleLower == "regularize hr" || roleLower == "regularizehr" || roleLower == "regularize-hr";
                 var isCallerLp = isCallerSuperAdmin || roleLower == "lp" || roleLower == "audit";
-                var isCallerReportingManager = req.ReportingManagerId == callerEmployeeId;
+                // Stamped manager OR the employee's CURRENT reporting head. Without the second
+                // test, a request raised under a previous manager can be seen by the new
+                // manager but not acted on -- it would fail with "Only the reporting manager
+                // ... can approve this request."
+                var callerEcode = await _context.tblEmployees.AsNoTracking()
+                    .Where(e => e.EmployeeId == callerEmployeeId)
+                    .Select(e => e.Ecode)
+                    .FirstOrDefaultAsync();
+                var isCallerReportingManager =
+                    req.ReportingManagerId == callerEmployeeId
+                    || (!string.IsNullOrWhiteSpace(callerEcode)
+                        && string.Equals(wrapper.ReportHeadEcode, callerEcode, StringComparison.OrdinalIgnoreCase));
 
                 var now = DateTime.UtcNow;
                 var trimmedRemarks = dto.Remarks?.Trim();
@@ -1121,6 +1132,17 @@ WHERE EXISTS (
                     .Select(e => e.LocationId)
                     .FirstOrDefaultAsync();
 
+                // ReportingManagerId is a SNAPSHOT taken when the request was raised. When an
+                // employee is moved to a new reporting head afterwards, the request keeps
+                // pointing at the OLD manager -- who is frequently inactive by then (they left,
+                // which is why the team was re-pointed). The request is then invisible to the
+                // new manager and unreachable by the old one, and sits Pending for good.
+                // Match the caller's own Ecode against the employee's CURRENT head as well.
+                string? currentEmployeeEcode = await _context.tblEmployees
+                    .Where(e => e.EmployeeId == currentEmployeeId)
+                    .Select(e => e.Ecode)
+                    .FirstOrDefaultAsync();
+
                 // === Pending tab: limit to current attendance cycle (26th of prev month → today inclusive) for all roles ===
                 // EXCEPT the HR layer (IT Superadmin). Every request has to reach HR to be
                 // finalized, so HR's Pending tab is not date-limited at all -- otherwise a
@@ -1208,8 +1230,11 @@ WHERE EXISTS (
                          && (x.request.LpApprovalStatusId == AttendanceStatuses.Pending
                              || x.request.LpApprovalStatusId == null))
                         // Manager queue: caller is the reporting manager, request still
-                        // pending manager action (stage 1)
-                        || (x.request.ReportingManagerId == currentEmployeeId
+                        // pending manager action (stage 1). Stamped manager OR current head --
+                        // same re-pointing problem as the default branch below.
+                        || ((x.request.ReportingManagerId == currentEmployeeId
+                             || (currentEmployeeEcode != null
+                                 && x.employee.ReportHeadEcode == currentEmployeeEcode))
                             && (x.request.ManagerApprovalStatusId == AttendanceStatuses.Pending
                                 || x.request.ManagerApprovalStatusId == null)));
                 }
@@ -1217,7 +1242,13 @@ WHERE EXISTS (
                 {
                     // Default: team manager view (sees reportees' pending/all requests)
                     var effectiveManagerId = managerId > 0 ? managerId : currentEmployeeId;
-                    query = query.Where(x => x.request.ReportingManagerId == effectiveManagerId);
+                    // Either the request was stamped to me, OR the employee reports to me NOW
+                    // (see the currentEmployeeEcode note above -- re-pointed teams otherwise
+                    // leave their old requests stranded on an inactive manager).
+                    query = query.Where(x =>
+                        x.request.ReportingManagerId == effectiveManagerId
+                        || (currentEmployeeEcode != null
+                            && x.employee.ReportHeadEcode == currentEmployeeEcode));
 
                     // Manager's Pending tab must hide requests the manager has already acted on
                     // (overall request.StatusId may still be Pending while LP is acting).
@@ -2755,6 +2786,9 @@ WHERE EXISTS (
             using var command = connection.CreateCommand();
             command.CommandText = "prc_Daily_Attendance_range";
             command.CommandType = CommandType.StoredProcedure;
+            // Scans 6 linked-server punch sources; ~60 s for a 2-week range on prod (03-Nov-2026),
+            // past the 30 s default.
+            command.CommandTimeout = 300;
 
             var fromParam = command.CreateParameter();
             fromParam.ParameterName = "@FromDate";
@@ -2805,6 +2839,33 @@ WHERE EXISTS (
                     NoOfPunches = reader.IsDBNull(reader.GetOrdinal("NoOfPunches")) ? 0 : reader.GetInt32(reader.GetOrdinal("NoOfPunches")),
                     TotalHours = reader["TotalHours"]?.ToString() ?? "0.00"
                 });
+            }
+            await reader.CloseAsync();
+
+            // Store each punch was actually made at (the proc returns times only).
+            if (records.Count > 0 && connection is SqlConnection sqlConnection)
+            {
+                // Whole range live: the proc reads ATTLOG directly, so it has punches the saved table lacks.
+                var map = await PunchLocationLookup.LoadAsync(sqlConnection, new[] { ecode }, fromDate, toDate, liveWholeRange: true);
+                foreach (var r in records)
+                {
+                    var punches = new[] { r.Punch1, r.Punch2, r.Punch3, r.Punch4, r.Punch5, r.Punch6,
+                                          r.Punch7, r.Punch8, r.Punch9, r.Punch10, r.Punch11, r.Punch12 };
+                    var locs = new Dictionary<string, string>();
+                    string? first = null, last = null;
+                    for (var n = 0; n < punches.Length; n++)
+                    {
+                        var time = PunchLocationLookup.ParseTime(punches[n]);
+                        if (time == null) continue;
+                        var st = PunchLocationLookup.Find(map, r.UserId, r.PunchDate, time);
+                        if (n == 0) first = st;
+                        last = st;
+                        if (st != null) locs["Punch" + (n + 1)] = st;
+                    }
+                    r.PunchLocations = locs.Count > 0 ? locs : null;
+                    r.PunchInLocation = first;
+                    r.PunchOutLocation = r.NoOfPunches > 1 ? last : null;
+                }
             }
 
             return records;

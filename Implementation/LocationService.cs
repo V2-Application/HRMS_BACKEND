@@ -409,13 +409,19 @@ namespace HRMSAPI.Implementation
         {
             try
             {
-                int locationid = _context.tblLocations.Where(a => a.STCode == stcode && a.IsActive == true)
-                                    .Select(a => a.LocationId).FirstOrDefault();
+                // Match every location row with this STCode, active or not: a store can be
+                // marked inactive while employees are still on it (HR32 on 14-Oct-2026 had 38
+                // active employees on an inactive location), and their slips/attendance must
+                // still load. Only the employees themselves are filtered to active.
+                var locationIds = await _context.tblLocations.AsNoTracking()
+                    .Where(a => a.STCode == stcode && (a.IsDeleted == null || a.IsDeleted == false))
+                    .Select(a => a.LocationId)
+                    .ToListAsync();
 
                 var employees = await _context.tblEmployees
                     .AsNoTracking()
                     .Where(e =>
-                        e.LocationId == locationid &&
+                        e.LocationId.HasValue && locationIds.Contains(e.LocationId.Value) &&
                         e.IsActive == true &&
                         (e.IsDeleted == null || e.IsDeleted == false))
                     .Select(e => new

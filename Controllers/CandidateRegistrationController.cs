@@ -43,6 +43,37 @@ namespace HRMSAPI.Controllers
             return c;
         }
 
+        /// <summary>
+        /// Do the Training* columns exist on this server?
+        ///
+        /// They are added by DatabaseScripts/Add_CandidateRegistration_TrainingLocation_20261005.sql,
+        /// which is applied per environment. Until it has run, this controller must keep
+        /// working on the old column set -- there are 330 live registrations and a public
+        /// form behind it.
+        ///
+        /// The check has to happen HERE rather than as an IF inside the SQL: SQL Server
+        /// resolves column names when it compiles the whole batch, so an
+        /// "IF COL_LENGTH(...) ... ELSE SELECT TrainingState ..." batch fails with
+        /// "Invalid column name" on an un-migrated server even though that branch is
+        /// never taken. Verified against prod on 05-Oct-2026.
+        ///
+        /// Cached for the lifetime of the app: adding a column is a deploy-time event,
+        /// and the cost of being wrong is one restart.
+        /// </summary>
+        private static bool? _hasTrainingColumns;
+
+        private static async Task<bool> HasTrainingColumnsAsync(SqlConnection conn)
+        {
+            if (_hasTrainingColumns.HasValue) return _hasTrainingColumns.Value;
+
+            await using var cmd = new SqlCommand(
+                "SELECT CASE WHEN COL_LENGTH('dbo.tblCandidateRegistration', 'TrainingState') IS NULL THEN 0 ELSE 1 END;",
+                conn);
+            var present = Convert.ToInt32(await cmd.ExecuteScalarAsync()) == 1;
+            _hasTrainingColumns = present;
+            return present;
+        }
+
         // Uploaded docs are stored as paths relative to wwwroot (served via app.UseStaticFiles()).
         // Prepend the same base URL already used for resume/proof links elsewhere (Reports:ResumeBaseUrl)
         // so the portal gets a fully-qualified, clickable link instead of a bare relative path.
@@ -81,6 +112,12 @@ namespace HRMSAPI.Controllers
             [FromForm] string? CollegeUniversity,
             [FromForm] string? PassingYear,
             [FromForm] string? PreferredLearningMode,
+            // "Training Preferred Location" on the reference form. ModeOfTraining and
+            // PreferredLearningMode above are no longer asked for by the form but stay
+            // in the signature and the table: 330 prod rows already carry them.
+            [FromForm] string? TrainingState,
+            [FromForm] string? TrainingCity,
+            [FromForm] string? TrainingLocality,
             [FromForm] bool AgreedToTerms = false)
         {
             if (string.IsNullOrWhiteSpace(FullName))
@@ -101,7 +138,23 @@ namespace HRMSAPI.Controllers
 
                 // 1) Insert the row first to get the identity Id (used as the file folder)
                 int newId;
-                const string insertSql = @"
+                // On a server where the Training* columns have not been added yet, fall
+                // back to the original column list so public submissions keep succeeding
+                // (the location answers are simply not stored until the DDL is applied).
+                var hasLoc = await HasTrainingColumnsAsync(conn);
+
+                var insertSql = hasLoc ? @"
+INSERT INTO dbo.tblCandidateRegistration
+    (ProgramApplyingFor, ModeOfTraining, FullName, MobileNumber, WhatsAppNumber, Email,
+     DateOfBirth, Gender, HighestQualification, Specialization, CollegeUniversity, PassingYear,
+     PreferredLearningMode, TrainingState, TrainingCity, TrainingLocality,
+     AgreedToTerms, CreatedOn, CreatedIp)
+OUTPUT INSERTED.Id
+VALUES
+    (@ProgramApplyingFor, @ModeOfTraining, @FullName, @MobileNumber, @WhatsAppNumber, @Email,
+     @DateOfBirth, @Gender, @HighestQualification, @Specialization, @CollegeUniversity, @PassingYear,
+     @PreferredLearningMode, @TrainingState, @TrainingCity, @TrainingLocality,
+     @AgreedToTerms, GETDATE(), @CreatedIp);" : @"
 INSERT INTO dbo.tblCandidateRegistration
     (ProgramApplyingFor, ModeOfTraining, FullName, MobileNumber, WhatsAppNumber, Email,
      DateOfBirth, Gender, HighestQualification, Specialization, CollegeUniversity, PassingYear,
@@ -111,6 +164,7 @@ VALUES
     (@ProgramApplyingFor, @ModeOfTraining, @FullName, @MobileNumber, @WhatsAppNumber, @Email,
      @DateOfBirth, @Gender, @HighestQualification, @Specialization, @CollegeUniversity, @PassingYear,
      @PreferredLearningMode, @AgreedToTerms, GETDATE(), @CreatedIp);";
+
                 await using (var cmd = new SqlCommand(insertSql, conn))
                 {
                     void P(string n, object? v) => cmd.Parameters.Add(new SqlParameter(n, v ?? DBNull.Value));
@@ -127,6 +181,12 @@ VALUES
                     P("@CollegeUniversity", NullIfBlank(CollegeUniversity));
                     P("@PassingYear", NullIfBlank(PassingYear));
                     P("@PreferredLearningMode", NullIfBlank(PreferredLearningMode));
+                    if (hasLoc)
+                    {
+                        P("@TrainingState", NullIfBlank(TrainingState));
+                        P("@TrainingCity", NullIfBlank(TrainingCity));
+                        P("@TrainingLocality", NullIfBlank(TrainingLocality));
+                    }
                     cmd.Parameters.Add(new SqlParameter("@AgreedToTerms", SqlDbType.Bit) { Value = AgreedToTerms });
                     P("@CreatedIp", NullIfBlank(ip));
                     newId = Convert.ToInt32(await cmd.ExecuteScalarAsync());
@@ -161,12 +221,65 @@ WHERE Id = @Id;";
             }
         }
 
+        // ---------- States for the "Training Preferred Location" dropdown ----------
+        // [AllowAnonymous] because the registration form is reachable pre-login from
+        // the login page, exactly like Register above. Read-only, no parameters.
+        //
+        // Reads dbo.State (36 rows: states + UTs). There is also a dbo.City keyed on
+        // StateId, but it is EMPTY, so City stays a free-text box on the form rather
+        // than a dropdown that would offer nothing.
+        [AllowAnonymous]
+        [HttpGet("States")]
+        public async Task<IActionResult> States()
+        {
+            try
+            {
+                var rows = new List<string>();
+                await using var conn = Open();
+                await using var cmd = new SqlCommand(
+                    @"SELECT StateName FROM dbo.State WITH (NOLOCK)
+                      WHERE ISNULL(StateName, '') <> ''
+                      ORDER BY StateName;", conn);
+                await using var r = await cmd.ExecuteReaderAsync();
+                while (await r.ReadAsync())
+                    rows.Add(r.GetString(0));
+
+                return Ok(new { status = true, data = rows });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { status = false, message = "Failed to fetch states: " + ex.Message });
+            }
+        }
+
         // Common SELECT used by the listing + export (ordered newest first).
         // Optional filters: search text and a CreatedOn date range (inclusive).
-        private const string ListSql = @"
+        //
+        // The three Training* columns are added by DatabaseScripts/
+        // Add_CandidateRegistration_TrainingLocation_20261005.sql. Where that has not
+        // been applied yet, the un-migrated variant selects literal NULLs instead, so
+        // the listing and the export keep working rather than failing with "Invalid
+        // column name". Both variants return the SAME column shape, so every caller
+        // (listing, export) reads the same field names either way.
+        private static string ListSql(bool hasLocationColumns) => hasLocationColumns ? @"
 SELECT Id, ProgramApplyingFor, ModeOfTraining, FullName, MobileNumber, WhatsAppNumber, Email,
        DateOfBirth, Gender, HighestQualification, Specialization, CollegeUniversity, PassingYear,
-       PreferredLearningMode, PhotoPath, ResumePath, AadhaarPath, MarksheetPath, AgreedToTerms, CreatedOn
+       PreferredLearningMode, TrainingState, TrainingCity, TrainingLocality,
+       PhotoPath, ResumePath, AadhaarPath, MarksheetPath, AgreedToTerms, CreatedOn
+FROM dbo.tblCandidateRegistration
+WHERE (@search IS NULL OR FullName LIKE '%' + @search + '%' OR Email LIKE '%' + @search + '%'
+       OR MobileNumber LIKE '%' + @search + '%' OR ProgramApplyingFor LIKE '%' + @search + '%'
+       OR TrainingState LIKE '%' + @search + '%' OR TrainingCity LIKE '%' + @search + '%')
+  AND (@from IS NULL OR CreatedOn >= @from)
+  AND (@to   IS NULL OR CreatedOn <  @to)
+ORDER BY Id DESC;" : @"
+SELECT Id, ProgramApplyingFor, ModeOfTraining, FullName, MobileNumber, WhatsAppNumber, Email,
+       DateOfBirth, Gender, HighestQualification, Specialization, CollegeUniversity, PassingYear,
+       PreferredLearningMode,
+       TrainingState    = CAST(NULL AS nvarchar(100)),
+       TrainingCity     = CAST(NULL AS nvarchar(200)),
+       TrainingLocality = CAST(NULL AS nvarchar(400)),
+       PhotoPath, ResumePath, AadhaarPath, MarksheetPath, AgreedToTerms, CreatedOn
 FROM dbo.tblCandidateRegistration
 WHERE (@search IS NULL OR FullName LIKE '%' + @search + '%' OR Email LIKE '%' + @search + '%'
        OR MobileNumber LIKE '%' + @search + '%' OR ProgramApplyingFor LIKE '%' + @search + '%')
@@ -202,7 +315,7 @@ ORDER BY Id DESC;";
 
             var rows = new List<Dictionary<string, object?>>();
             await using var conn = Open();
-            await using var cmd = new SqlCommand(ListSql, conn);
+            await using var cmd = new SqlCommand(ListSql(await HasTrainingColumnsAsync(conn)), conn);
             cmd.Parameters.Add(new SqlParameter("@search", (object?)search ?? DBNull.Value));
             cmd.Parameters.Add(new SqlParameter("@from", from));
             cmd.Parameters.Add(new SqlParameter("@to", to));
@@ -245,7 +358,9 @@ ORDER BY Id DESC;";
                 "S.No", "Reg. ID", "Full Name", "Mobile Number", "WhatsApp Number", "Email",
                 "Date of Birth", "Gender", "Program Applying For", "Mode of Training",
                 "Highest Qualification", "Specialization", "College/University", "Passing Year",
-                "Preferred Learning Mode", "Agreed To Terms",
+                "Preferred Learning Mode",
+                "Preferred State", "Preferred City", "Preferred Locality",
+                "Agreed To Terms",
                 "Photo", "Resume", "Aadhaar/ID", "Marksheet",
                 "Form Filled Date", "Form Filled Time"
             };
@@ -259,7 +374,7 @@ ORDER BY Id DESC;";
             }
 
             await using var conn = Open();
-            await using var cmd = new SqlCommand(ListSql, conn);
+            await using var cmd = new SqlCommand(ListSql(await HasTrainingColumnsAsync(conn)), conn);
             cmd.Parameters.Add(new SqlParameter("@search", (object?)search ?? DBNull.Value));
             cmd.Parameters.Add(new SqlParameter("@from", from));
             cmd.Parameters.Add(new SqlParameter("@to", to));
@@ -290,7 +405,10 @@ ORDER BY Id DESC;";
                     ws.Cell(row, 13).Value = Str("CollegeUniversity");
                     ws.Cell(row, 14).Value = Str("PassingYear");
                     ws.Cell(row, 15).Value = Str("PreferredLearningMode");
-                    ws.Cell(row, 16).Value = (r["AgreedToTerms"] is DBNull) ? "" : (Convert.ToBoolean(r["AgreedToTerms"]) ? "Yes" : "No");
+                    ws.Cell(row, 16).Value = Str("TrainingState");
+                    ws.Cell(row, 17).Value = Str("TrainingCity");
+                    ws.Cell(row, 18).Value = Str("TrainingLocality");
+                    ws.Cell(row, 19).Value = (r["AgreedToTerms"] is DBNull) ? "" : (Convert.ToBoolean(r["AgreedToTerms"]) ? "Yes" : "No");
 
                     void SetDocLink(int col, string pathCol)
                     {
@@ -302,13 +420,13 @@ ORDER BY Id DESC;";
                         cell.Style.Font.Underline = XLFontUnderlineValues.Single;
                         cell.Style.Font.FontColor = XLColor.Blue;
                     }
-                    SetDocLink(17, "PhotoPath");
-                    SetDocLink(18, "ResumePath");
-                    SetDocLink(19, "AadhaarPath");
-                    SetDocLink(20, "MarksheetPath");
+                    SetDocLink(20, "PhotoPath");
+                    SetDocLink(21, "ResumePath");
+                    SetDocLink(22, "AadhaarPath");
+                    SetDocLink(23, "MarksheetPath");
                     // Form filled: date in dd-MMM-yy + separate time column
-                    ws.Cell(row, 21).Value = created.HasValue ? created.Value.ToString("dd-MMM-yy", CultureInfo.InvariantCulture) : "";
-                    ws.Cell(row, 22).Value = created.HasValue ? created.Value.ToString("HH:mm:ss", CultureInfo.InvariantCulture) : "";
+                    ws.Cell(row, 24).Value = created.HasValue ? created.Value.ToString("dd-MMM-yy", CultureInfo.InvariantCulture) : "";
+                    ws.Cell(row, 25).Value = created.HasValue ? created.Value.ToString("HH:mm:ss", CultureInfo.InvariantCulture) : "";
                     row++;
                 }
             }

@@ -12,9 +12,12 @@ namespace HRMSAPI.Controllers
     // Reads live from existing tables (tblEmployee + master joins) — no
     // snapshot table, no new schema. "Daily-updated" is satisfied implicitly:
     // every call returns the current state of tblEmployee.
-    // No writes anywhere; no auth required.
+    // No writes anywhere.
+    // 19-Oct-2026: no longer anonymous (it exposed every employee's address / DOB / mobile / email
+    // to anyone). Callers now need a login with the Employees Master page, or -- for an outside
+    // system -- the header  X-Api-Key: <IntegrationApiKey from appsettings>.
     [ApiController]
-    [AllowAnonymous]
+    [HRMSAPI.Extension.RequireLoginOrApiKey(HRMSAPI.Extension.EmployeeDataAccess.EmployeesMasterPage)]
     [Route("api/[controller]")]
     public class EmployeeMasterPublicController : ControllerBase
     {

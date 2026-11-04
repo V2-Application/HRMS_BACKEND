@@ -18,6 +18,12 @@ namespace HRMSAPI.DTO
         public string Punch12 { get; set; }
         public int NoOfPunches { get; set; }
         public string TotalHours { get; set; }
+
+        /// <summary>ST Code of the device the first / last punch was made at; null when unknown.</summary>
+        public string? PunchInLocation { get; set; }
+        public string? PunchOutLocation { get; set; }
+        /// <summary>ST Code per punch ("Punch1" -> "U105"); only punches with a known device.</summary>
+        public Dictionary<string, string>? PunchLocations { get; set; }
     }
 }
 

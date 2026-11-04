@@ -108,6 +108,17 @@ namespace HRMSAPI.Controllers
                 var result = await _resumeService.WritePartAsync(userClaims, statusId, searchTerm,
                     fromDate, toDate, allDates, ResumePartSizeBytes, part, tempPath, cancellationToken);
 
+                // Audit trail: who took which CVs, when. Written here rather than in the
+                // service because the IP and User-Agent only exist on HttpContext, and only
+                // once the ZIP actually exists, so the log records what was really handed
+                // over. LogDownloadAsync swallows its own failures -- a broken audit must
+                // never cost the user a multi-GB download -- so no try/catch is needed here.
+                await _resumeService.LogDownloadAsync(
+                    userClaims, result, statusId, searchTerm, fromDate, toDate, allDates,
+                    HttpContext.Connection.RemoteIpAddress?.ToString(),
+                    Request.Headers.UserAgent.ToString(),
+                    cancellationToken);
+
                 // Counts travel in headers so the UI can report skips without opening the ZIP.
                 // NOTE: HttpContext.Response, not ControllerBase.Response — the project has
                 // its own `Response` DTO type which shadows the property in this namespace.

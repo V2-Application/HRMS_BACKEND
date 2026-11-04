@@ -22,6 +22,14 @@
     <None Include="efpt.config.json.user" />
   </ItemGroup>
 
+  <!-- Documentation, not application content. The web SDK treats every .json in the
+       project as Content and copies it to the publish output, so without this the
+       Postman collection would be deployed onto the prod server. -->
+  <ItemGroup>
+    <Content Remove="StoreAttendance_Postman_Collection.json" />
+    <None Include="StoreAttendance_Postman_Collection.json" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="BCrypt.Net-Next" Version="4.0.3" />
     <PackageReference Include="ClosedXML" Version="0.104.2" />
@@ -54,6 +62,13 @@
   <ItemGroup>
     <Folder Include="TrainedFaces\" />
     <Folder Include="wwwroot\" />
+  </ItemGroup>
+
+  <!-- Dev-only features, left out of a prod publish with:
+       dotnet publish -c Release -p:ExcludeDevOnly=true
+       Salary Slips V2: its tables/menu exist on dev only (DatabaseScripts/Create_tblSalarySlipData_20261007.sql). -->
+  <ItemGroup Condition="'$(ExcludeDevOnly)' == 'true'">
+    <Compile Remove="Controllers\SalarySlipV2Controller.cs" />
   </ItemGroup>
 
 </Project>

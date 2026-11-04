@@ -75,6 +75,7 @@ namespace HRMSAPI.Controllers
 
         [HttpGet("multipunch-by-ecode")]
         [AllowAnonymous]
+        [RequireLoginOrApiKey]   // 19-Oct-2026: was fully anonymous (anyone's punches)
         public async Task<IActionResult> GetMultiPunchByEcode([FromQuery] DateTime fromDate, [FromQuery] DateTime toDate, [FromQuery] string ecode)
         {
             if (string.IsNullOrWhiteSpace(ecode))
@@ -1004,7 +1005,7 @@ namespace HRMSAPI.Controllers
         #region Employee Attendance Request List
 
         [HttpGet("employee-attendance-requests/{employeeId}")]
-        //[Authorize]
+        [Authorize]   // 19-Oct-2026: was commented out -- geo-punches (location, IP) of anyone were public
         public async Task<IActionResult> GetEmployeeAttendanceRequestList([FromRoute] long employeeId, [FromQuery] DateTime? date = null)
         {
             try

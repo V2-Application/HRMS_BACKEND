@@ -97,11 +97,13 @@ namespace HRMSAPI.Extensions
             {
                 services.AddHostedService<Backgroundservices>();
                 services.AddHostedService<ScheduledShiftApplicationService>();
+                services.AddHostedService<EmployeeMovementApplyService>();   // approved movements -> Employee Master on their effective date
             }
             services.AddHttpContextAccessor();
             services.Configure<EmailSettings>(configuration.GetSection("EmailSettings"));
             services.AddScoped<IEmailService, EmailService>();
             services.AddScoped<IEmpAttendanceService, EmpAttendanceService>();
+            services.AddScoped<IStoreAttendanceService, StoreAttendanceService>();
             services.AddScoped<IStoreService, StoreService>();
             services.AddHttpClient();
             services.AddSingleton<FaceValidator>();
