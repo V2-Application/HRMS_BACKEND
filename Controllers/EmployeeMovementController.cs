@@ -63,7 +63,9 @@ namespace HRMSAPI.Controllers
             public const string Temporary = "TEMPORARY";
         }
 
-        private static readonly string[] AdminRoles ={ "master", "superadmin", "itsuperadmin" };
+        // RBAC (19-Nov): only IT Superadmin has every right on this page; Master / SuperAdmin are
+        // treated like any other role here.
+        private static readonly string[] AdminRoles = { "itsuperadmin" };
         private static readonly string[] SeeAllRoles = { "hr", "hrhead" };
 
         private SqlConnection Open()
@@ -75,14 +77,34 @@ namespace HRMSAPI.Controllers
 
         // ---------------------------------------------------------------- caller
 
+        // Rights on this page, assigned per role by IT Superadmin in the RBAC panel: Actions under
+        // the "Employee Movement" sub-module (ActionMaster, ticks in RBACNode). Seeded by
+        // DatabaseScripts/Add_EmployeeMovement_RbacActions_20261119.sql.
+        private static class Rights
+        {
+            public const string ViewAll = "View All Requests";       // All Requests tab, any history, Department HOD
+            public const string ApproveAll = "Approve Any Step";     // approve / reject whatever step is pending
+            public const string RaiseAny = "Raise For Anyone";       // raise for any employee
+            public const string OwnOnly = "Own Requests Only";       // raise / see only their own requests
+            public const string Report = "Movement Report";          // date-range report download
+        }
+
         private sealed class Caller
         {
             public long EmployeeId;
             public string Ecode = string.Empty;
             public string Name = string.Empty;
             public HashSet<string> Roles = new();
-            public bool IsAdmin => Roles.Overlaps(AdminRoles);
-            public bool CanSeeAll => IsAdmin || Roles.Overlaps(SeeAllRoles);
+            public HashSet<string> Granted = new(StringComparer.OrdinalIgnoreCase);
+            public bool IsAdmin => Roles.Overlaps(AdminRoles);   // IT Superadmin: every right
+            bool Has(string right) => IsAdmin || Granted.Contains(right);
+            public bool CanSeeAll => Has(Rights.ViewAll);
+            public bool CanApproveAll => Has(Rights.ApproveAll);
+            public bool CanRaiseAny => Has(Rights.RaiseAny);
+            public bool CanReport => Has(Rights.Report);
+            public bool OwnOnly => !IsAdmin && Granted.Contains(Rights.OwnOnly) && !CanSeeAll && !CanRaiseAny;
+            public bool IsSelf(string? ecode) =>
+                Ecode.Length > 0 && string.Equals(Ecode, (ecode ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase);
         }
 
         // "HR-HEAD", "HR Head", "IT Superadmin" -> "hrhead", "hrhead", "itsuperadmin"
@@ -108,12 +130,76 @@ namespace HRMSAPI.Controllers
                 "SELECT r.RoleName FROM dbo.tblEmployeeRole er JOIN dbo.tblRole r ON r.RoleId = er.RoleId WHERE er.EmployeeId = @Id",
                 P("@Id", employeeId)))
                 caller.Roles.Add(NormRole(row["RoleName"] as string));
+
+            // Rights ticked in the RBAC panel for any of the caller's roles.
+            bool configured = false;
+            foreach (var row in Query(conn, null, @"
+SELECT a.ActionName,
+       CASE WHEN EXISTS (SELECT 1 FROM dbo.tblEmployeeRole er
+                         JOIN dbo.tblRole r ON r.RoleId = er.RoleId
+                         JOIN dbo.RBACNode n ON n.RoleId = r.RoleId AND n.NodeType = 'Action' AND n.RefId = a.Id AND n.IsChecked = 1
+                         WHERE er.EmployeeId = @Id) THEN 1 ELSE 0 END AS Granted
+FROM dbo.ActionMaster a
+WHERE a.SubModuleId = (SELECT TOP 1 m.SubModuleId FROM dbo.tblPageRouteMap m WHERE m.RoutePath = @Route)
+  AND ISNULL(a.IsActive, 1) = 1 AND ISNULL(a.IsDeleted, 0) = 0",
+                P("@Id", employeeId), P("@Route", PageRoute)))
+            {
+                configured = true;
+                if (Convert.ToInt32(row["Granted"]) == 1) caller.Granted.Add(row["ActionName"] as string ?? string.Empty);
+            }
+
+            // Before the actions exist in the RBAC panel: HR / HR Head get all, plain Employee own only.
+            if (!configured)
+            {
+                if (caller.Roles.Overlaps(SeeAllRoles))
+                    caller.Granted.UnionWith(new[] { Rights.ViewAll, Rights.ApproveAll, Rights.RaiseAny });
+                else if (caller.Roles.Count > 0 && caller.Roles.All(r => r == "employee"))
+                    caller.Granted.Add(Rights.OwnOnly);
+            }
             return caller;
         }
 
         private string ClientIp() => HttpContext.Connection.RemoteIpAddress?.ToString() ?? string.Empty;
 
         // ---------------------------------------------------------------- endpoints
+
+        // GET api/EmployeeMovement/Me -- what the caller may do on this page (drives the tabs).
+        [HttpGet("Me")]
+        public IActionResult Me()
+        {
+            using var conn = Open();
+            var caller = GetCaller(conn);
+            return Ok(new { status = true, data = new {
+                ecode = caller.Ecode, name = caller.Name, isAdmin = caller.IsAdmin,
+                canSeeAll = caller.CanSeeAll, canApproveAll = caller.CanApproveAll, canRaiseAny = caller.CanRaiseAny,
+                canReport = caller.CanReport, ownOnly = caller.OwnOnly } });
+        }
+
+        // GET api/EmployeeMovement/Report?from=2026-11-01&to=2026-11-30&dateType=raised|effective
+        // Every request in the range with its full approval trail (for the Excel download).
+        // IT Superadmin, or a role given "Movement Report" in the RBAC panel.
+        [HttpGet("Report")]
+        public IActionResult Report([FromQuery] DateTime from, [FromQuery] DateTime to, [FromQuery] string dateType = "raised")
+        {
+            if (from == default || to == default) return BadRequest(new { status = false, message = "From and To dates are required." });
+            if (to.Date < from.Date) return BadRequest(new { status = false, message = "To date cannot be before From date." });
+            using var conn = Open();
+            var caller = GetCaller(conn);
+            if (!caller.CanReport) return StatusCode(403, new { status = false, message = "You do not have the Movement Report right." });
+
+            string col = string.Equals(dateType, "effective", StringComparison.OrdinalIgnoreCase) ? "r.EffectiveDate" : "r.CreatedOn";
+            var p = new[] { P("@F", from.Date), P("@T", to.Date.AddDays(1)) };
+            var requests = Query(conn, null, RequestSelect + $" WHERE {col} >= @F AND {col} < @T ORDER BY r.Id", p);
+            var steps = Query(conn, null, $@"
+SELECT s.RequestId, s.StepNo, s.StepName, s.ApproverEcode, a.FullName AS ApproverName,
+       s.StatusId, s.ActionBy, s.ActionByName, s.ActionOn, s.Remarks
+FROM dbo.tblEmployeeMovementStep s
+JOIN dbo.tblEmployeeMovementRequest r ON r.Id = s.RequestId
+OUTER APPLY (SELECT TOP 1 x.[FULL NAME] AS FullName FROM dbo.tblEmployee x WHERE x.Ecode = s.ApproverEcode ORDER BY x.IsActive DESC) a
+WHERE {col} >= @F AND {col} < @T
+ORDER BY s.RequestId, s.StepNo", P("@F", from.Date), P("@T", to.Date.AddDays(1)));
+            return Ok(new { status = true, data = new { requests, steps } });
+        }
 
         // GET api/EmployeeMovement/Preview?ecode=V41797
         // Current org fields of the employee + any open movement request.
@@ -122,6 +208,9 @@ namespace HRMSAPI.Controllers
         {
             if (string.IsNullOrWhiteSpace(ecode)) return BadRequest(new { status = false, message = "E-code is required." });
             using var conn = Open();
+            var caller = GetCaller(conn);
+            if (caller.OwnOnly && !caller.IsSelf(ecode))
+                return StatusCode(403, new { status = false, message = "You can raise a movement request for yourself only." });
             var emp = LoadEmployee(conn, null, ecode.Trim());
             if (emp == null) return NotFound(new { status = false, message = "Employee not found." });
 
@@ -238,9 +327,13 @@ ORDER BY d.DepartmentName");
             // HR sheet, 1st level: raised by the direct reporting manager or the HOD (store: Cluster
             // Manager of the store; Head Office: HOD of the department). Admins may always raise.
             // Checked first, so someone who may not raise learns nothing else about the employee.
+            // RBAC (19-Nov): HR / HR Head raise for anyone; everyone may raise their own; the plain
+            // Employee role raises only their own.
             bool curIsHo = IsHeadOffice(conn, null, curLoc);
             var curHead = curIsHo ? DepartmentHod(conn, null, curDept) : StoreClusterManager(conn, null, curLoc);
-            bool mayRaise = caller.IsAdmin
+            if (caller.OwnOnly && !caller.IsSelf(empEcode))
+                return StatusCode(403, new { status = false, message = "You can raise a movement request for yourself only." });
+            bool mayRaise = caller.CanRaiseAny || caller.IsSelf(empEcode)
                 || (curRm.Length > 0 && string.Equals(caller.Ecode, curRm, StringComparison.OrdinalIgnoreCase))
                 || (curHead.ecode != null && string.Equals(caller.Ecode, curHead.ecode, StringComparison.OrdinalIgnoreCase));
             if (!mayRaise)
@@ -472,7 +565,7 @@ VALUES (@R, @No, @Code, @Name, @Type, @Role, @Ecode, @Status, @Remarks, CASE WHE
             List<Dictionary<string, object?>> rows;
             if (scope == "mine")
             {
-                rows = Query(conn, null, RequestSelect + " WHERE (r.CreatedBy = @By OR r.EmployeeId = @Emp) ORDER BY r.Id DESC",
+                rows = Query(conn, null, RequestSelect + (caller.OwnOnly ? " WHERE r.EmployeeId = @Emp" : " WHERE (r.CreatedBy = @By OR r.EmployeeId = @Emp)") + " ORDER BY r.Id DESC",
                     P("@By", caller.EmployeeId.ToString()), P("@Emp", caller.EmployeeId));
             }
             else if (scope == "all")
@@ -528,9 +621,9 @@ VALUES (@R, @No, @Code, @Name, @Type, @Role, @Ecode, @Status, @Remarks, CASE WHE
 
             string empEcode = (emp["Ecode"] as string ?? string.Empty).Trim();
             bool allowed = caller.CanSeeAll
-                || string.Equals(caller.Ecode, empEcode, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(caller.Ecode, (emp["ReportHeadEcode"] as string ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase);
-            if (!allowed) return StatusCode(403, new { status = false, message = "Only HR, the employee or their reporting manager can see this history." });
+                || caller.IsSelf(empEcode)
+                || (!caller.OwnOnly && caller.IsSelf(emp["ReportHeadEcode"] as string));
+            if (!allowed) return StatusCode(403, new { status = false, message = caller.OwnOnly ? "You can see your own movement history only." : "Only HR, the employee or their reporting manager can see this history." });
 
             var requests = Query(conn, null, RequestSelect + " WHERE r.EmployeeId = @E ORDER BY r.Id DESC", P("@E", emp["EmployeeId"]));
             var steps = Query(conn, null, @"
@@ -671,7 +764,7 @@ ORDER BY s.RequestId DESC, s.StepNo", P("@E", emp["EmployeeId"]));
             using (var conn = Open())
             {
                 var caller = GetCaller(conn);
-                if (!caller.CanSeeAll) return StatusCode(403, new { status = false, message = "Only HR / HR Head / admin can run this." });
+                if (!caller.CanSeeAll && !caller.CanApproveAll) return StatusCode(403, new { status = false, message = "Only HR / HR Head / admin can run this." });
             }
             var (applied, failed) = ApplyDueRequests(_config.GetConnectionString("DefaultConnection")!, _ => { });
             return Ok(new { status = true, message = $"{applied} request(s) applied to the Employee Master" + (failed > 0 ? $", {failed} could not be applied yet." : "."), data = new { applied, failed } });
@@ -903,7 +996,7 @@ WHERE d.DepartmentId = @D", P("@D", departmentId)).FirstOrDefault();
             if (req["CurrentStepId"] == null) return false;
             int st = Convert.ToInt32(req["StatusId"]);
             if (st != RequestStatus.Pending && st != RequestStatus.Approved) return false;
-            if (caller.IsAdmin) return true;
+            if (caller.CanApproveAll) return true;   // IT Superadmin, or "Approve Any Step" in the RBAC panel
             string type = (req["CurrentApproverType"] as string ?? string.Empty).ToUpperInvariant();
             if (type == "ROLE") return caller.Roles.Contains(NormRole(req["CurrentApproverRole"] as string));
             string appr = (req["CurrentApproverEcode"] as string ?? string.Empty).Trim();

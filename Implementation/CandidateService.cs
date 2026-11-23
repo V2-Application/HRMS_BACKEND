@@ -1275,7 +1275,8 @@ namespace HRMSAPI.Implementation
                 // enforcing first-come-first-served at the moment of ecode issuance rather than
                 // blocking everyone up front just because the pipeline is oversubscribed.
                 int.TryParse(candidate.LOCATION, out var apprLocId);
-                if (!isRevertToPending && apprLocId > 0 && apprDeptId > 0 && apprDesigId > 0)
+                // Part-time (company PT, PT ecodes) is outside the BGT budget: no seat condition.
+                if (!isRevertToPending && apprLocId > 0 && apprDeptId > 0 && apprDesigId > 0 && candidate.CompanyId != PartTimeCompanyId)
                 {
                     var apprSeatCheck = await CheckSeatAvailabilityAsync(
                         apprLocId, apprDeptId, candidate.SubDepartmentId1, candidate.SubDepartmentId2, candidate.SubDepartmentId3,
@@ -2132,6 +2133,10 @@ namespace HRMSAPI.Implementation
             }
             return (true, null);
         }
+
+        // tblCompany 3 = "PT" (part-time, PT ecodes). 20-Nov-2026: part-time hires join without
+        // any BGT seat condition -- the BGT Seat Master budgets full-time seats only.
+        private const int PartTimeCompanyId = 3;
 
         // "Freeze the budget": is there an unfilled BGT seat for this Store + Department +
         // Sub-Department(1/2/3) + Designation? Backed by usp_CheckCandidateSeatAvailability
@@ -4321,7 +4326,8 @@ OUTER APPLY (
 
                     // Skipped when no department was submitted (e.g. store logins) — there's
                     // nothing to check a BGT seat against without a department.
-                    if (location > 0 && department > 0 && designation > 0)
+                    // Part-time (company PT, PT ecodes) is outside the BGT budget: no seat condition.
+                    if (location > 0 && department > 0 && designation > 0 && candidateUpdate.companyId != PartTimeCompanyId)
                     {
                         var seatCheck = await CheckSeatAvailabilityAsync((int)location, (int)department, subDept1, subDept2, subDept3, (int)designation, salary, null);
                         var seatResult = seatCheck.Data as SeatAvailabilityResultDTO;

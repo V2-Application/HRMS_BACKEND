@@ -533,7 +533,25 @@ namespace HRMSAPI.Implementation
                 // Apply filtering based on role
                 if (role.Trim().ToLower() != "superadmin")
                 {
-                    query = query.Where(x => x.request.ReportingManagerId == managerId);
+                    // A PENDING request follows the employee's CURRENT reporting manager:
+                    // when the reporting manager is changed, or the manager the request was
+                    // sent to goes inactive, the request moves to the new manager's list.
+                    // It stays with the original manager only while the employee has no
+                    // active current manager. Actioned requests stay with the original manager.
+                    var managerEcode = await _context.tblEmployees.AsNoTracking()
+                        .Where(e => e.EmployeeId == managerId)
+                        .Select(e => e.Ecode)
+                        .FirstOrDefaultAsync();
+
+                    query = query.Where(x =>
+                        x.request.StatusId == 4 && x.employee != null
+                            ? (managerEcode != null && x.employee.ReportHeadEcode == managerEcode)
+                              || (x.request.ReportingManagerId == managerId
+                                  && !_context.tblEmployees.Any(h =>
+                                         h.Ecode == x.employee.ReportHeadEcode
+                                         && h.IsActive == true
+                                         && (h.IsDeleted == null || h.IsDeleted == false)))
+                            : x.request.ReportingManagerId == managerId);
                 }
 
                 // Apply statusId filter
@@ -563,15 +581,57 @@ namespace HRMSAPI.Implementation
                 // Get total record count before pagination
                 int totalRecords = await query.CountAsync();
 
-                // Apply pagination
+                // Apply pagination (newest first, so page 1 always holds the latest requests)
                 query = query
+                    .OrderByDescending(x => x.request.LeaveRequestId)
                     .Skip((pageNumber - 1) * pageSize)
                     .Take(pageSize);
 
                 // Fetch results to memory for client-side processing
                 var results = await query.ToListAsync();
 
-                // Map to DTO with client-side ReportHeadName and Reliever resolution
+                // Look up report-head names and relievers in one query each instead of
+                // three queries per row (a SuperAdmin page holds thousands of rows).
+                var headEcodes = results
+                    .Where(x => x.employee != null && x.employee.ReportHeadEcode != null)
+                    .Select(x => x.employee.ReportHeadEcode)
+                    .Distinct()
+                    .ToList();
+                var headNames = (await _context.tblEmployees.AsNoTracking()
+                        .Where(row => headEcodes.Contains(row.Ecode))
+                        .Select(row => new { row.Ecode, row.FULL_NAME, row.EmployeeId })
+                        .ToListAsync())
+                    .GroupBy(row => row.Ecode)
+                    .ToDictionary(g => g.Key, g => g.OrderBy(row => row.EmployeeId).First().FULL_NAME);
+
+                var relievers = new List<(DateTime AssignedOnDate, DateTime? ReleasedOnDate, string Name, string Ecode)>();
+                if (results.Count > 0)
+                {
+                    var minStart = results.Min(x => x.request.StartDate);
+                    var maxStart = results.Max(x => x.request.StartDate);
+                    relievers = (await (from history in _context.AssignLocationHistories.AsNoTracking()
+                                        join reliever in _context.tblEmployees.AsNoTracking()
+                                            on history.EmployeeId equals reliever.EmployeeId
+                                        where history.EmployeeId.HasValue
+                                            && history.AssignedReason == "Reliever"
+                                            && history.IsActive == true
+                                            && history.AssignedOnDate <= maxStart
+                                            && (history.ReleasedOnDate == null || history.ReleasedOnDate >= minStart)
+                                        select new { history.AssignedOnDate, history.ReleasedOnDate, reliever.FULL_NAME, reliever.Ecode })
+                                       .ToListAsync())
+                        .OrderByDescending(r => r.AssignedOnDate)
+                        .Select(r => (r.AssignedOnDate, r.ReleasedOnDate, r.FULL_NAME, r.Ecode))
+                        .ToList();
+                }
+                (string Name, string Ecode) RelieverOn(DateTime startDate)
+                {
+                    foreach (var r in relievers)
+                        if (r.AssignedOnDate <= startDate && (r.ReleasedOnDate == null || r.ReleasedOnDate >= startDate))
+                            return (r.Name ?? "N/A", r.Ecode ?? "N/A");
+                    return ("N/A", "N/A");
+                }
+
+                // Map to DTO
                 var result = results.Select(x => new LeaveRequestDto
                 {
                     LeaveRequestId = x.request.LeaveRequestId,
@@ -597,10 +657,8 @@ namespace HRMSAPI.Implementation
                     ReportingManagerId = x.request.ReportingManagerId,
                     ReportHeadEcode = x.employee != null ? x.employee.ReportHeadEcode ?? "N/A" : "N/A",
                     ReportHeadName = x.employee != null && x.employee.ReportHeadEcode != null
-                        ? (_context.tblEmployees.AsNoTracking()
-                            .Where(row => row.Ecode == x.employee.ReportHeadEcode)
-                            .Select(row => row.FULL_NAME)
-                            .FirstOrDefault() ?? "N/A")
+                        && headNames.TryGetValue(x.employee.ReportHeadEcode, out var headName)
+                        ? headName ?? "N/A"
                         : "N/A",
                     LocationName = x.location != null ? x.location.LocationName ?? "N/A" : "N/A",
                     STCode = x.location != null ? x.location.STCode ?? "N/A" : "N/A",
@@ -612,30 +670,8 @@ namespace HRMSAPI.Implementation
                     FirstHalf = x.request.FirstHalf,
                     SecondHalf = x.request.SecondHalf,
                     FullDay = x.request.FullDay,
-                    RelieverName = (from history in _context.AssignLocationHistories.AsNoTracking()
-                                    join reliever in _context.tblEmployees.AsNoTracking()
-                                        on history.EmployeeId equals reliever.EmployeeId
-                                    where history.EmployeeId.HasValue
-                                        && history.EmployeeId ==reliever.EmployeeId
-                                        && history.AssignedReason == "Reliever"
-                                        && history.IsActive == true
-                                        && history.AssignedOnDate <= x.request.StartDate
-                                        && (history.ReleasedOnDate == null || history.ReleasedOnDate >= x.request.StartDate)
-                                    orderby history.AssignedOnDate descending
-                                    select reliever.FULL_NAME)
-                                    .FirstOrDefault() ?? "N/A",
-                    RelieverEcode = (from history in _context.AssignLocationHistories.AsNoTracking()
-                                     join reliever in _context.tblEmployees.AsNoTracking()
-                                         on history.EmployeeId equals reliever.EmployeeId
-                                     where history.EmployeeId.HasValue
-                                         && history.EmployeeId == reliever.EmployeeId
-                                         && history.AssignedReason == "Reliever"
-                                         && history.IsActive == true
-                                         && history.AssignedOnDate <= x.request.StartDate
-                                         && (history.ReleasedOnDate == null || history.ReleasedOnDate >= x.request.StartDate)
-                                     orderby history.AssignedOnDate descending
-                                     select reliever.Ecode)
-                                     .FirstOrDefault() ?? "N/A"
+                    RelieverName = RelieverOn(x.request.StartDate).Name,
+                    RelieverEcode = RelieverOn(x.request.StartDate).Ecode
                 }).OrderByDescending(x => x.LeaveRequestId).ToList();
 
                 return new PagedResult<LeaveRequestDto>(result, totalRecords);

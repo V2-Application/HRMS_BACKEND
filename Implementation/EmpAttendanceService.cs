@@ -2770,6 +2770,79 @@ WHERE EXISTS (
             return punches;
         }
 
+        // dbo.prc_Daily_Attendance_range with @Ecode applied at every punch source. Punches are copied
+        // to #p (one small remote read per source); 5-minute duplicate removal, Punch1..12 pivot and
+        // TotalHours are the proc's own, unchanged.
+        private const string MultiPunchRangeByEcodeSql = @"
+SET NOCOUNT ON;
+CREATE TABLE #p (Machine_Company_Name nvarchar(100), E_code nvarchar(100), Attendance_Punch datetime);
+
+INSERT #p SELECT 'Saviour', cardno, officepunch
+FROM [192.168.151.31\MSSQLSERVER1].[savior].[dbo].Machinerawpunch
+WHERE CAST(officepunch AS DATE) BETWEEN @FromDate AND @ToDate AND cardno = @Ecode;
+
+INSERT #p SELECT 'Saviour', EmpCode, PunchDateTime
+FROM [192.168.151.31\MSSQLSERVER1].[savior].[dbo].Attendance
+WHERE CAST(PunchDateTime AS DATE) BETWEEN @FromDate AND @ToDate AND EmpCode = @Ecode;
+
+INSERT #p SELECT [Machine_Company_Name], [E_code], [Attendance_Punch]
+FROM [192.168.151.31\MSSQLSERVER1].[savior].[dbo].[vw_raw_attendance_data]
+WHERE CAST([Attendance_Punch] AS DATE) BETWEEN @FromDate AND @ToDate AND [E_code] = @Ecode;
+
+INSERT #p SELECT 'BIOMEX', Employeecode, Logdatetime
+FROM [192.168.151.25].[SmartOfficedb].[dbo].ATTLOG
+WHERE CAST(Logdatetime AS DATE) BETWEEN @FromDate AND @ToDate AND Employeecode = @Ecode;
+
+INSERT #p SELECT [Machine_Company_Name], [E_code], [Attendance_Punch]
+FROM [192.168.149.182].[matrix].[dbo].[vw_raw_attendance_data]
+WHERE CAST([Attendance_Punch] AS DATE) BETWEEN @FromDate AND @ToDate AND [E_code] = @Ecode;
+
+INSERT #p SELECT [Machine_Company_Name], [E_code], [Attendance_Punch]
+FROM [192.168.149.182].[etimetracklite1].[dbo].[vw_raw_attendance_data]
+WHERE CAST([Attendance_Punch] AS DATE) BETWEEN @FromDate AND @ToDate AND [E_code] = @Ecode;
+
+;WITH OrderedPunches AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY E_code, CAST(Attendance_Punch AS DATE) ORDER BY Attendance_Punch) AS rn
+    FROM #p
+),
+FilteredPunches AS (
+    SELECT p1.* FROM OrderedPunches p1
+    WHERE NOT EXISTS (
+        SELECT 1 FROM OrderedPunches p2
+        WHERE p2.E_code = p1.E_code
+          AND CAST(p2.Attendance_Punch AS DATE) = CAST(p1.Attendance_Punch AS DATE)
+          AND p2.rn < p1.rn
+          AND DATEDIFF(SECOND, p2.Attendance_Punch, p1.Attendance_Punch) < 300)
+),
+PunchCTE AS (
+    SELECT [E_code] AS UserID, CAST([Attendance_Punch] AS DATE) AS PDate, CAST([Attendance_Punch] AS TIME) AS [InTime],
+           'Punch' + CAST(ROW_NUMBER() OVER (PARTITION BY CAST([Attendance_Punch] AS DATE), [E_code]
+                                             ORDER BY CAST([Attendance_Punch] AS TIME)) AS VARCHAR) AS PunchNo
+    FROM FilteredPunches
+)
+SELECT UserID, PDate,
+    ISNULL([Punch1], '') AS [Punch1], ISNULL([Punch2], '') AS [Punch2], ISNULL([Punch3], '') AS [Punch3],
+    ISNULL([Punch4], '') AS [Punch4], ISNULL([Punch5], '') AS [Punch5], ISNULL([Punch6], '') AS [Punch6],
+    ISNULL([Punch7], '') AS [Punch7], ISNULL([Punch8], '') AS [Punch8], ISNULL([Punch9], '') AS [Punch9],
+    ISNULL([Punch10], '') AS [Punch10], ISNULL([Punch11], '') AS [Punch11], ISNULL([Punch12], '') AS [Punch12],
+    (CASE WHEN [Punch1] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch2] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch3] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch4] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch5] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch6] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch7] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch8] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch9] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch10] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch11] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch12] IS NOT NULL THEN 1 ELSE 0 END) AS NoOfPunches,
+    RIGHT('0' + CAST((ISNULL(DATEDIFF(MINUTE, [Punch1], [Punch2]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch3], [Punch4]), 0) +
+                      ISNULL(DATEDIFF(MINUTE, [Punch5], [Punch6]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch7], [Punch8]), 0) +
+                      ISNULL(DATEDIFF(MINUTE, [Punch9], [Punch10]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch11], [Punch12]), 0)) / 60 AS VARCHAR), 2)
+    + '.' +
+    RIGHT('0' + CAST((ISNULL(DATEDIFF(MINUTE, [Punch1], [Punch2]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch3], [Punch4]), 0) +
+                      ISNULL(DATEDIFF(MINUTE, [Punch5], [Punch6]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch7], [Punch8]), 0) +
+                      ISNULL(DATEDIFF(MINUTE, [Punch9], [Punch10]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch11], [Punch12]), 0)) % 60 AS VARCHAR), 2) AS TotalHours
+FROM PunchCTE
+PIVOT (MAX([InTime]) FOR PunchNo IN ([Punch1], [Punch2], [Punch3], [Punch4], [Punch5], [Punch6],
+                                     [Punch7], [Punch8], [Punch9], [Punch10], [Punch11], [Punch12])) AS PivotTable
+ORDER BY UserID ASC, PDate ASC;";
+
         public async Task<List<MultiPunchAttendanceDto>> FetchPunchesRangeByEcodeAsync(DateTime fromDate, DateTime toDate, string ecode)
         {
             if (string.IsNullOrWhiteSpace(ecode))
@@ -2784,25 +2857,30 @@ WHERE EXISTS (
             await connection.OpenAsync();
 
             using var command = connection.CreateCommand();
-            command.CommandText = "prc_Daily_Attendance_range";
-            command.CommandType = CommandType.StoredProcedure;
-            // Scans 6 linked-server punch sources; ~60 s for a 2-week range on prod (03-Nov-2026),
-            // past the 30 s default.
+            // Same output as dbo.prc_Daily_Attendance_range, which pulls every employee's punches from
+            // the 6 linked-server sources and filters by ECode only at the end (~50 s even for one day,
+            // 12-Nov-2026). Filtering at each source brings it to ~5 s. The proc is left unchanged.
+            command.CommandText = MultiPunchRangeByEcodeSql;
+            command.CommandType = CommandType.Text;
             command.CommandTimeout = 300;
 
             var fromParam = command.CreateParameter();
             fromParam.ParameterName = "@FromDate";
+            fromParam.DbType = DbType.Date;
             fromParam.Value = fromDate.Date;
             command.Parameters.Add(fromParam);
 
             var toParam = command.CreateParameter();
             toParam.ParameterName = "@ToDate";
+            toParam.DbType = DbType.Date;
             toParam.Value = toDate.Date;
             command.Parameters.Add(toParam);
 
             var ecodeParam = command.CreateParameter();
             ecodeParam.ParameterName = "@Ecode";
-            ecodeParam.Value = ecode;
+            ecodeParam.DbType = DbType.String;
+            ecodeParam.Size = 50;
+            ecodeParam.Value = ecode.Trim();
             command.Parameters.Add(ecodeParam);
 
             using var reader = await command.ExecuteReaderAsync();

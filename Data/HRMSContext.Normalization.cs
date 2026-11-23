@@ -1,3 +1,6 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
@@ -66,28 +69,100 @@ namespace HRMSAPI.Data
             }
         }
 
+        // 19-Nov-2026: an employee who becomes active again must not keep the Last Working Day
+        // (DateOfLeft) of the earlier exit. The Activate button already cleared it, but other
+        // paths (DC employee form, bulk uploads) set IsActive = true and left the old date, so it
+        // is enforced here for every save: IsActive false/null -> true clears DateOfLeft,
+        // DOL_Reason and DeletedOn.
+        private void ClearExitFieldsOnReactivation()
+        {
+            foreach (var entry in ChangeTracker.Entries<tblEmployee>())
+            {
+                if (entry.State != EntityState.Modified || entry.Entity.IsActive != true) continue;
+                if (entry.Property(e => e.IsActive).OriginalValue == true) continue;
+                entry.Entity.DateOfLeft = null;
+                entry.Entity.DOL_Reason = null;
+                entry.Entity.DeletedOn = null;
+            }
+        }
+
+        // 20-Nov-2026: when an employee goes inactive (separation, Inactivate button, bulk upload,
+        // employee form), the active employees reporting to them must not keep an inactive
+        // reporting manager -- their ReportHeadEcode is blanked in the same save.
+        private List<string> EcodesBeingInactivated()
+        {
+            var ecodes = new List<string>();
+            foreach (var entry in ChangeTracker.Entries<tblEmployee>())
+            {
+                if (entry.State != EntityState.Modified || entry.Entity.IsActive == true) continue;
+                if (entry.Property(e => e.IsActive).OriginalValue != true) continue;
+                if (!string.IsNullOrWhiteSpace(entry.Entity.Ecode)) ecodes.Add(entry.Entity.Ecode.Trim());
+            }
+            return ecodes;
+        }
+
+        private static void BlankReportingManager(IEnumerable<tblEmployee> reportees, List<string> inactivated)
+        {
+            var now = DateTime.Now;
+            foreach (var r in reportees)
+            {
+                // skip one that is itself being inactivated in this save (or already re-pointed)
+                if (r.IsActive != true || inactivated.Contains(r.Ecode?.Trim() ?? "", StringComparer.OrdinalIgnoreCase)) continue;
+                if (!inactivated.Contains(r.ReportHeadEcode?.Trim() ?? "", StringComparer.OrdinalIgnoreCase)) continue;
+                r.ReportHeadEcode = null;
+                r.UpdatedOn = now;
+            }
+        }
+
+        private IQueryable<tblEmployee> ActiveReporteesOf(List<string> ecodes) =>
+            tblEmployees.Where(x => x.IsActive == true && ecodes.Contains(x.ReportHeadEcode));
+
+        private void ClearReportingManagerOfInactivated()
+        {
+            var ecodes = EcodesBeingInactivated();
+            if (ecodes.Count == 0) return;
+            BlankReportingManager(ActiveReporteesOf(ecodes).ToList(), ecodes);
+        }
+
+        private async Task ClearReportingManagerOfInactivatedAsync(CancellationToken ct)
+        {
+            var ecodes = EcodesBeingInactivated();
+            if (ecodes.Count == 0) return;
+            BlankReportingManager(await ActiveReporteesOf(ecodes).ToListAsync(ct), ecodes);
+        }
+
+        private void BeforeSave()
+        {
+            ClearExitFieldsOnReactivation();
+            NormalizeUpperCaseFields();
+        }
+
         public override int SaveChanges()
         {
-            NormalizeUpperCaseFields();
+            ClearReportingManagerOfInactivated();
+            BeforeSave();
             return base.SaveChanges();
         }
 
         public override int SaveChanges(bool acceptAllChangesOnSuccess)
         {
-            NormalizeUpperCaseFields();
+            ClearReportingManagerOfInactivated();
+            BeforeSave();
             return base.SaveChanges(acceptAllChangesOnSuccess);
         }
 
-        public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+        public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
         {
-            NormalizeUpperCaseFields();
-            return base.SaveChangesAsync(cancellationToken);
+            await ClearReportingManagerOfInactivatedAsync(cancellationToken);
+            BeforeSave();
+            return await base.SaveChangesAsync(cancellationToken);
         }
 
-        public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+        public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
         {
-            NormalizeUpperCaseFields();
-            return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+            await ClearReportingManagerOfInactivatedAsync(cancellationToken);
+            BeforeSave();
+            return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
         }
     }
 }

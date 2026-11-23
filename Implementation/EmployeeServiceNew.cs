@@ -618,7 +618,9 @@ namespace HRMSAPI.Implementation
                                           .FirstOrDefault();
                     candidate.reportinHeadEcode = reportingheadecode ?? "";
                     candidate.isActive = employeeEntity.IsActive ?? false;
-                    candidate.LastWorkingDay = _context.tblEmployeeSeprations
+                    // Active employee -> no Last Working Day (an old separation / exit date from
+                    // before a reactivation must not show in the Employee Master).
+                    candidate.LastWorkingDay = employeeEntity.IsActive == true ? null : _context.tblEmployeeSeprations
                                                 .Where(a => a.EmployeeId == Id && a.IsApprovedByHR==true && a.IsApprovedByManager==true)
                                                 .Select(a => (DateTime?)a.LastDay)
                                                 .FirstOrDefault() ?? _context.tblEmployees
