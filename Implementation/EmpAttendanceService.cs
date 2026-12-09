@@ -1,6 +1,7 @@
 ﻿using ClosedXML.Excel;
-using DocumentFormat.OpenXml.Drawing.Charts;
-using DocumentFormat.OpenXml.InkML;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Spreadsheet;
 using HRMSAPI.Data;
 using HRMSAPI.DTO;
 using HRMSAPI.Interfaces;
@@ -17,6 +18,7 @@ using System.Data.Common;
 using System.Net;
 using System.Security.Claims;
 using System.Text.Json;
+using System.Threading;
 using static HRMSAPI.Enum.Enums;
 
 namespace HRMSAPI.Implementation
@@ -360,6 +362,56 @@ namespace HRMSAPI.Implementation
 
 
         #region Attendance Request
+        // Regularize gate: an employee may raise a regularization if their role has the RBAC
+        // Regularize action (107), OR an admin has opened a Regularize Access window for their
+        // ecode / store / globally on the request date. Admin/HR roles always allowed.
+        // FAIL-OPEN: any lookup error (e.g. the window table is absent on prod) returns true so
+        // the pre-existing ungated behaviour is preserved. DEV feature.
+        private async Task<bool> IsRegularizeAllowedAsync(long employeeId, DateTime requestDate, string? role)
+        {
+            try
+            {
+                var rl = (role ?? string.Empty).Trim().ToLowerInvariant();
+                if (rl == "master" || rl == "superadmin" || rl == "it superadmin"
+                    || rl == "regularize hr" || rl == "regularizehr" || rl == "regularize-hr")
+                    return true;
+
+                await using var conn = new SqlConnection(_configuration.GetConnectionString("DefaultConnection"));
+                await conn.OpenAsync();
+
+                // 1) Does the employee's role still have the Regularize action checked?
+                await using (var c = conn.CreateCommand())
+                {
+                    c.CommandTimeout = 30;
+                    c.CommandText = @"
+SELECT COUNT(*) FROM dbo.tblEmployeeRole er
+JOIN dbo.RBACNode n ON n.RoleId = er.RoleId AND n.NodeType = 'Action' AND n.RefId = 107 AND n.IsChecked = 1
+WHERE er.EmployeeId = @e;";
+                    c.Parameters.AddWithValue("@e", employeeId);
+                    if (Convert.ToInt32(await c.ExecuteScalarAsync()) > 0) return true;
+                }
+
+                // 2) Otherwise require an open Regularize Access window on this date.
+                await using (var c = conn.CreateCommand())
+                {
+                    c.CommandTimeout = 30;
+                    c.CommandText = @"
+SELECT COUNT(*) FROM dbo.tblRegularizeAccessWindow w
+LEFT JOIN dbo.tblEmployee e ON e.EmployeeId = @e
+LEFT JOIN dbo.tblLocation l ON l.LocationId = e.LocationId
+WHERE w.IsActive = 1 AND CAST(w.AccessDate AS date) = CAST(@d AS date)
+  AND ( (w.Ecode = e.Ecode) OR (w.STCode = l.STCode) OR (w.Ecode IS NULL AND w.STCode IS NULL) );";
+                    c.Parameters.AddWithValue("@e", employeeId);
+                    c.Parameters.AddWithValue("@d", requestDate.Date);
+                    return Convert.ToInt32(await c.ExecuteScalarAsync()) > 0;
+                }
+            }
+            catch
+            {
+                return true; // fail-open — never block due to a lookup/schema issue
+            }
+        }
+
         public async Task<int> CreateAttendanceRequestAsync(AttendanceRegularizationRequestDto requestDto, JwtLoginDetailDto loginDetail, string? fileUrl)
 
         {
@@ -393,6 +445,11 @@ namespace HRMSAPI.Implementation
                     }
                 }
 
+
+                // Regularize access gate (see IsRegularizeAllowedAsync): blocks raising when the
+                // employee has neither the RBAC Regularize action nor an admin-opened window for the date.
+                if (!await IsRegularizeAllowedAsync(employeeId, requestDto.RequestDate, loginDetail?.role))
+                    throw new InvalidOperationException("Regularization is not open for you on this date. Please contact HR.");
 
                 var isAlreadyRequested = await _context.tblAttendanceRegularizationRequests
                      .FirstOrDefaultAsync(r => r.EmployeeId == employeeId
@@ -736,7 +793,7 @@ namespace HRMSAPI.Implementation
                     .Join(_context.tblEmployees,
                         r => r.EmployeeId,
                         e => e.EmployeeId,
-                        (r, e) => new { Request = r, Ecode = e.Ecode })
+                        (r, e) => new { Request = r, Ecode = e.Ecode, ReportHeadEcode = e.ReportHeadEcode })
                     .FirstOrDefaultAsync(x => x.Request.AttendanceRequestId == requestId);
 
                 if (wrapper == null)
@@ -748,16 +805,58 @@ namespace HRMSAPI.Implementation
                 var req = wrapper.Request;
                 var roleLower = role?.Trim().ToLowerInvariant();
                 var isCallerSuperAdmin = roleLower == "superadmin" || roleLower == "it superadmin" || roleLower == "master";
+                // ===== Third layer: HR =====
+                // EVERY request ends up here: the overall StatusId cannot become
+                // Approved until HR has approved, so nothing is finalized without
+                // passing through this layer.
+                //
+                // HR is IT Superadmin, and ONLY IT Superadmin. SuperAdmin, Master and
+                // Regularize HR all behave the same way as each other: they stamp
+                // Manager + LP and the request then waits for HR.
+                var isCallerHr = roleLower == "it superadmin";
+                var isCallerRegularizeHr = roleLower == "regularize hr" || roleLower == "regularizehr" || roleLower == "regularize-hr";
                 var isCallerLp = isCallerSuperAdmin || roleLower == "lp" || roleLower == "audit";
-                var isCallerReportingManager = req.ReportingManagerId == callerEmployeeId;
+                // Stamped manager OR the employee's CURRENT reporting head. Without the second
+                // test, a request raised under a previous manager can be seen by the new
+                // manager but not acted on -- it would fail with "Only the reporting manager
+                // ... can approve this request."
+                var callerEcode = await _context.tblEmployees.AsNoTracking()
+                    .Where(e => e.EmployeeId == callerEmployeeId)
+                    .Select(e => e.Ecode)
+                    .FirstOrDefaultAsync();
+                var isCallerReportingManager =
+                    req.ReportingManagerId == callerEmployeeId
+                    || (!string.IsNullOrWhiteSpace(callerEcode)
+                        && string.Equals(wrapper.ReportHeadEcode, callerEcode, StringComparison.OrdinalIgnoreCase));
 
                 var now = DateTime.UtcNow;
                 var trimmedRemarks = dto.Remarks?.Trim();
 
                 // ===== Role-based logic =====
-                if (isCallerSuperAdmin || callerEmployeeId==10)
+                if (isCallerHr)
                 {
-                    // SuperAdmin updates both
+                    // HR decision is enough on its own: stamp all three layers so no
+                    // other approval is needed, whatever state Manager / LP were in.
+                    req.HrApprovalStatusId = dto.StatusId;
+                    req.HrApproverId = callerEmployeeId;
+                    req.HrApprovalOn = now;
+                    req.HrRemarks = trimmedRemarks;
+
+                    req.ManagerApprovalStatusId = dto.StatusId;
+                    req.ManagerApproverId = callerEmployeeId;
+                    req.ManagerApprovalOn = now;
+                    req.ManagerRemarks = trimmedRemarks;
+
+                    req.LpApprovalStatusId = dto.StatusId;
+                    req.LpApproverId = callerEmployeeId;
+                    req.LpApprovalOn = now;
+                    req.LpRemarks = trimmedRemarks;
+                }
+                else if (isCallerSuperAdmin || isCallerRegularizeHr || callerEmployeeId == 10)
+                {
+                    // SuperAdmin / Master / Regularize HR: all clear Manager + LP in one
+                    // go, but the HR layer is left untouched, so finalStatus below stays
+                    // Pending until IT Superadmin acts.
                     req.ManagerApprovalStatusId = dto.StatusId;
                     req.ManagerApproverId = callerEmployeeId;
                     req.ManagerApprovalOn = now;
@@ -813,13 +912,21 @@ namespace HRMSAPI.Implementation
                 }
 
                 // ===== Final Status =====
+                // Three layers now: Manager -> LP -> HR.
+                //   * any layer rejecting finalizes the request as Rejected (unchanged);
+                //   * Approved requires the HR layer to have approved. Manager + LP
+                //     approvals on their own leave the request Pending, waiting on HR.
+                // HR NULL means HR has not acted, so it counts as Pending.
                 int manager = req.ManagerApprovalStatusId ?? AttendanceStatuses.Pending;
                 int lp = req.LpApprovalStatusId ?? AttendanceStatuses.Pending;
+                int hr = req.HrApprovalStatusId ?? AttendanceStatuses.Pending;
 
                 int finalStatus =
-                    (manager == AttendanceStatuses.Rejected || lp == AttendanceStatuses.Rejected)
+                    (manager == AttendanceStatuses.Rejected
+                     || lp == AttendanceStatuses.Rejected
+                     || hr == AttendanceStatuses.Rejected)
                         ? AttendanceStatuses.Rejected
-                        : (manager == AttendanceStatuses.Approved && lp == AttendanceStatuses.Approved)
+                        : (hr == AttendanceStatuses.Approved)
                             ? AttendanceStatuses.Approved
                             : AttendanceStatuses.Pending;
 
@@ -895,6 +1002,43 @@ namespace HRMSAPI.Implementation
 
 
 
+        // Returns AttendanceRequestIds that an admin has explicitly opened for approval via a
+        // Regularize Access window (dbo.tblRegularizeAccessWindow, OpenApprovals=1) matching the
+        // employee's Ecode / store STCode on the request date. Additive to the normal cycle window.
+        // Env-guarded: the table is a dev-only feature; if it is absent this returns an empty list.
+        private async Task<List<long>> GetRegularizeWindowOpenRequestIdsAsync()
+        {
+            var ids = new List<long>();
+            try
+            {
+                await using var conn = new SqlConnection(_configuration.GetConnectionString("DefaultConnection"));
+                await conn.OpenAsync();
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandTimeout = 60;
+                cmd.CommandText = @"
+SELECT r.AttendanceRequestId
+FROM dbo.tblAttendanceRegularizationRequest r
+JOIN dbo.tblEmployee e ON e.EmployeeId = r.EmployeeId
+LEFT JOIN dbo.tblLocation l ON l.LocationId = e.LocationId
+WHERE EXISTS (
+    SELECT 1 FROM dbo.tblRegularizeAccessWindow w
+    WHERE w.IsActive = 1 AND w.OpenApprovals = 1
+      AND CAST(w.AccessDate AS date) = CAST(r.RequestDate AS date)
+      AND ( (w.Ecode  IS NOT NULL AND w.Ecode  = e.Ecode)
+         OR (w.STCode IS NOT NULL AND w.STCode = l.STCode)
+         OR (w.Ecode  IS NULL AND w.STCode IS NULL) )
+);";
+                await using var rdr = await cmd.ExecuteReaderAsync();
+                while (await rdr.ReadAsync())
+                    ids.Add(Convert.ToInt64(rdr.GetValue(0)));
+            }
+            catch
+            {
+                // Table not present on this environment (e.g. prod) — feature simply inactive.
+            }
+            return ids;
+        }
+
         public async Task<PagedResult<AttendanceRegularizationRequestDto>> GetRegularizationRequestsAsync(
        long managerId,
        string role,
@@ -964,13 +1108,19 @@ namespace HRMSAPI.Implementation
         on r.LpApproverId equals lp.EmployeeId into lps
     from lpEmp in lps.DefaultIfEmpty()
 
+        // HR LEFT JOIN (third approval layer)
+    join hr in _context.tblEmployees.AsNoTracking()
+        on r.HrApproverId equals hr.EmployeeId into hrs
+    from hrEmp in hrs.DefaultIfEmpty()
+
     select new
     {
         request = r,
         employee = e,
         location,
         manager,
-        lpEmp
+        lpEmp,
+        hrEmp
     };
 
                 var roleNorm = role.Trim().ToLowerInvariant();
@@ -982,14 +1132,45 @@ namespace HRMSAPI.Implementation
                     .Select(e => e.LocationId)
                     .FirstOrDefaultAsync();
 
+                // ReportingManagerId is a SNAPSHOT taken when the request was raised. When an
+                // employee is moved to a new reporting head afterwards, the request keeps
+                // pointing at the OLD manager -- who is frequently inactive by then (they left,
+                // which is why the team was re-pointed). The request is then invisible to the
+                // new manager and unreachable by the old one, and sits Pending for good.
+                // Match the caller's own Ecode against the employee's CURRENT head as well.
+                string? currentEmployeeEcode = await _context.tblEmployees
+                    .Where(e => e.EmployeeId == currentEmployeeId)
+                    .Select(e => e.Ecode)
+                    .FirstOrDefaultAsync();
+
                 // === Pending tab: limit to current attendance cycle (26th of prev month → today inclusive) for all roles ===
-                if (statusId == 4)
+                // EXCEPT the HR layer (IT Superadmin). Every request has to reach HR to be
+                // finalized, so HR's Pending tab is not date-limited at all -- otherwise a
+                // request that ages past the cycle boundary would become invisible to the
+                // only role that can close it, and sit Pending for good.
+                var roleNormForWindow = role.Trim().ToLowerInvariant();
+                bool isHrLayerRole = roleNormForWindow == "it superadmin";
+
+                if (statusId == 4 && !isHrLayerRole)
                 {
                     var today = DateTime.Today;
                     var prevMonth = today.AddMonths(-1);
                     var cycleFrom = new DateTime(prevMonth.Year, prevMonth.Month, 26);
+
+                    // Regularize HR gets the same window as SuperAdmin now that it no longer
+                    // finalizes requests; the extra cycle it used to get belonged to the
+                    // final-approver role, which is IT Superadmin.
                     var cycleToExclusive = today.AddDays(1); // today inclusive
-                    query = query.Where(x => x.request.RequestDate >= cycleFrom && x.request.RequestDate < cycleToExclusive);
+
+                    // ADDITIVE: also surface requests that an admin has opened for approval via a
+                    // Regularize Access window (tblRegularizeAccessWindow, OpenApprovals=1) for the
+                    // employee's Ecode / store STCode on the request date — even if outside the cycle.
+                    // Env-guarded: if the (dev-only) table is absent this silently no-ops.
+                    var windowedIds = await GetRegularizeWindowOpenRequestIdsAsync();
+
+                    query = query.Where(x =>
+                        (x.request.RequestDate >= cycleFrom && x.request.RequestDate < cycleToExclusive)
+                        || windowedIds.Contains(x.request.AttendanceRequestId));
                 }
 
                 // === Role-based filtering ===
@@ -1003,12 +1184,19 @@ namespace HRMSAPI.Implementation
                 //  - SuperAdmin / StoreHR (non-actors) still see the entire org / their store by the
                 //    overall request.StatusId.
                 bool isSuperAdmin = roleNorm == "superadmin";
+                // Regularize HR sees ALL requests org-wide (like SuperAdmin), filtered by overall status.
+                // IT Superadmin holds the third (HR) approval layer, so it needs the same
+                // org-wide view -- otherwise the requests waiting on HR would never be
+                // visible to the only role that can finalize them (it used to fall through
+                // to the default "my reportees" branch).
+                bool isRegularizeHr = roleNorm == "regularize hr" || roleNorm == "regularizehr" || roleNorm == "regularize-hr"
+                                   || roleNorm == "it superadmin";
                 bool isApprovedOrRejectedView = statusId == AttendanceStatuses.Approved || statusId == AttendanceStatuses.Rejected;
                 bool isPendingView = statusId == AttendanceStatuses.Pending;
 
                 if (isApprovedOrRejectedView)
                 {
-                    if (!isSuperAdmin)
+                    if (!isSuperAdmin && !isRegularizeHr)
                     {
                         // Match on the caller's own tier status — manager-approved rows stay
                         // visible in the manager's Approved tab even while LP is still acting.
@@ -1018,9 +1206,9 @@ namespace HRMSAPI.Implementation
                     }
                     // SuperAdmin: no additional row filter; uses overall request.StatusId filter below.
                 }
-                else if (isSuperAdmin)
+                else if (isSuperAdmin || isRegularizeHr)
                 {
-                    // Pending / all view for SuperAdmin (strict role): see all rows in the org (still within the date cycle when statusId==4)
+                    // Pending / all view for SuperAdmin / Regularize HR: see all rows in the org (still within the date cycle when statusId==4)
                 }
                 else if (isStoreHr)
                 {
@@ -1042,8 +1230,11 @@ namespace HRMSAPI.Implementation
                          && (x.request.LpApprovalStatusId == AttendanceStatuses.Pending
                              || x.request.LpApprovalStatusId == null))
                         // Manager queue: caller is the reporting manager, request still
-                        // pending manager action (stage 1)
-                        || (x.request.ReportingManagerId == currentEmployeeId
+                        // pending manager action (stage 1). Stamped manager OR current head --
+                        // same re-pointing problem as the default branch below.
+                        || ((x.request.ReportingManagerId == currentEmployeeId
+                             || (currentEmployeeEcode != null
+                                 && x.employee.ReportHeadEcode == currentEmployeeEcode))
                             && (x.request.ManagerApprovalStatusId == AttendanceStatuses.Pending
                                 || x.request.ManagerApprovalStatusId == null)));
                 }
@@ -1051,7 +1242,13 @@ namespace HRMSAPI.Implementation
                 {
                     // Default: team manager view (sees reportees' pending/all requests)
                     var effectiveManagerId = managerId > 0 ? managerId : currentEmployeeId;
-                    query = query.Where(x => x.request.ReportingManagerId == effectiveManagerId);
+                    // Either the request was stamped to me, OR the employee reports to me NOW
+                    // (see the currentEmployeeEcode note above -- re-pointed teams otherwise
+                    // leave their old requests stranded on an inactive manager).
+                    query = query.Where(x =>
+                        x.request.ReportingManagerId == effectiveManagerId
+                        || (currentEmployeeEcode != null
+                            && x.employee.ReportHeadEcode == currentEmployeeEcode));
 
                     // Manager's Pending tab must hide requests the manager has already acted on
                     // (overall request.StatusId may still be Pending while LP is acting).
@@ -1066,7 +1263,7 @@ namespace HRMSAPI.Implementation
                 // Overall status filter applies only to roles that don't act on the request
                 // (SuperAdmin, StoreHR). Manager / LP / Audit are already tier-filtered above,
                 // so applying request.StatusId here would re-hide rows that the tier sees.
-                if (statusId != 0 && (isSuperAdmin || isStoreHr))
+                if (statusId != 0 && (isSuperAdmin || isStoreHr || isRegularizeHr))
                     query = query.Where(x => x.request.StatusId == statusId);
 
                 // Search (now also on STCode / LocationName)
@@ -1114,8 +1311,10 @@ namespace HRMSAPI.Implementation
                             ? (x.employee.FirstName + " " + x.employee.LastName)
                             : x.employee.FirstName ?? x.employee.LastName ?? "Unknown"),
 
-                    PunchIn = (TimeSpan)x.request.PunchIn,   // if PunchIn/PunchOut are nullable TimeSpan?, consider mapping to TimeSpan? to avoid exceptions
-                    PunchOut = (TimeSpan)x.request.PunchOut,
+                    // PunchIn/PunchOut are nullable in the table; some older requests have NULLs.
+                    // Coalesce to zero so the projection never throws on null (was hiding the whole list).
+                    PunchIn = x.request.PunchIn ?? TimeSpan.Zero,
+                    PunchOut = x.request.PunchOut ?? TimeSpan.Zero,
 
                     Reason = x.request.Reason != null ? x.request.Reason.Trim() : null,
                     Remarks = x.request.Remarks != null ? x.request.Remarks.Trim() : null,
@@ -1144,6 +1343,13 @@ namespace HRMSAPI.Implementation
                     LpRemarks = x.request.LpRemarks,
                     LpEcode = x.lpEmp != null ? x.lpEmp.Ecode ?? "Unknown" : "Unknown",
                     ManagerEcode = x.manager != null ? x.manager.Ecode ?? "Unknown" : "Unknown",
+
+                    // third layer (HR)
+                    HrApprovalStatusId = x.request.HrApprovalStatusId,
+                    HrApproverId = x.request.HrApproverId,
+                    HrApprovalOn = x.request.HrApprovalOn,
+                    HrRemarks = x.request.HrRemarks,
+                    HrEcode = x.hrEmp != null ? x.hrEmp.Ecode ?? "Unknown" : "Unknown",
                 }).ToListAsync();
 
                 return new PagedResult<AttendanceRegularizationRequestDto>(result, totalRecords);
@@ -1213,7 +1419,14 @@ namespace HRMSAPI.Implementation
                         LpApprovalStatusId = x.request.LpApprovalStatusId,
                         LpApproverId = x.request.LpApproverId,
                         LpApprovalOn = x.request.LpApprovalOn,
-                        LpRemarks = x.request.LpRemarks
+                        LpRemarks = x.request.LpRemarks,
+
+                        // third layer (HR) so the employee's own view shows where the
+                        // request actually stands
+                        HrApprovalStatusId = x.request.HrApprovalStatusId,
+                        HrApproverId = x.request.HrApproverId,
+                        HrApprovalOn = x.request.HrApprovalOn,
+                        HrRemarks = x.request.HrRemarks
                     })
                     .OrderByDescending(x => x.AttendanceRequestId)
                     .ToListAsync();
@@ -1291,8 +1504,10 @@ namespace HRMSAPI.Implementation
             };
         }
 
-        public async Task<AttendanceRecordGeo> GeoLocationAttendanceWithProc(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address, IFormFile? proofFile = null)
+        public async Task<AttendanceRecordGeo> GeoLocationAttendanceWithProc(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address, IFormFile? proofFile = null, string? employeeRemarks = null)
         {
+            employeeRemarks = string.IsNullOrWhiteSpace(employeeRemarks) ? null : employeeRemarks.Trim();
+            if (employeeRemarks?.Length > 500) employeeRemarks = employeeRemarks[..500];
             try
             {
                 // First, get employee details and validate
@@ -1396,6 +1611,24 @@ namespace HRMSAPI.Implementation
                             insertedId = id;
                         }
                     }
+
+                    // Employee's Clock In / Clock Out remark. Kept out of sp_InsertAttendanceRecord
+                    // (old proc left untouched) and out of AttendanceRecord.Remarks (that column is the
+                    // approver's remark, overwritten at approval). Written by the new punch Id; skipped
+                    // while the EmployeeRemarks column has not been added on this database yet.
+                    if (insertedId > 0 && employeeRemarks != null)
+                    {
+                        using var remCmd = connection.CreateCommand();
+                        remCmd.CommandText =
+                            "IF COL_LENGTH('dbo.AttendanceRecord','EmployeeRemarks') IS NOT NULL " +
+                            "EXEC sp_executesql N'UPDATE dbo.AttendanceRecord SET EmployeeRemarks = @r WHERE Id = @id AND EmployeeId = @emp', " +
+                            "N'@r NVARCHAR(500), @id INT, @emp BIGINT', @r = @r, @id = @id, @emp = @emp;";
+                        remCmd.CommandType = CommandType.Text;
+                        remCmd.Parameters.Add(new SqlParameter("@r", SqlDbType.NVarChar, 500) { Value = employeeRemarks });
+                        remCmd.Parameters.Add(new SqlParameter("@id", SqlDbType.Int) { Value = insertedId });
+                        remCmd.Parameters.Add(new SqlParameter("@emp", SqlDbType.BigInt) { Value = emp.EmployeeId });
+                        await remCmd.ExecuteNonQueryAsync();
+                    }
                 }
 
                 return new AttendanceRecordGeo
@@ -1411,6 +1644,7 @@ namespace HRMSAPI.Implementation
                     ClientIp = ip,
                     Address = address,
                     ProofPath = proofPath,
+                    EmployeeRemarks = employeeRemarks,
                 };
             }
             catch (SqlException ex)
@@ -1433,6 +1667,71 @@ namespace HRMSAPI.Implementation
                 throw;
             }
         }
+        /// <summary>
+        /// Geofence punches (AttendanceRecord) for the given employees -- by EmployeeId or by Ecode --
+        /// between two dates inclusive (CONVERT(DATE, PunchTimeUtc), same bucketing as the geo procs).
+        /// EmployeeRemarks comes back NULL while that column does not exist on this database.
+        /// The connection must already be open with no active reader.
+        /// </summary>
+        private static async Task<List<(long EmployeeId, GeoPunchExportDto Punch, DateTime PunchTime, string? EmployeeRemarks)>> LoadGeoPunchesCoreAsync(
+            DbConnection conn, IEnumerable<long>? employeeIds, IEnumerable<string>? ecodes,
+            DateTime fromDate, DateTime toDate, CancellationToken ct)
+        {
+            var result = new List<(long, GeoPunchExportDto, DateTime, string?)>();
+            var idCsv = employeeIds == null ? null : string.Join(",", employeeIds.Distinct());
+            var ecodeCsv = ecodes == null ? null : string.Join(",", ecodes.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim()).Distinct(StringComparer.OrdinalIgnoreCase));
+            if (string.IsNullOrEmpty(idCsv) && string.IsNullOrEmpty(ecodeCsv)) return result;
+
+            bool hasRemarksCol;
+            await using (var chk = conn.CreateCommand())
+            {
+                chk.CommandText = "SELECT CASE WHEN COL_LENGTH('dbo.AttendanceRecord','EmployeeRemarks') IS NULL THEN 0 ELSE 1 END";
+                hasRemarksCol = Convert.ToInt32(await chk.ExecuteScalarAsync(ct)) == 1;
+            }
+
+            await using var cmd = conn.CreateCommand();
+            var filter = !string.IsNullOrEmpty(idCsv)
+                ? "a.EmployeeId IN (SELECT TRY_CAST(value AS BIGINT) FROM STRING_SPLIT(@ids, ','))"
+                : "e.Ecode IN (SELECT LTRIM(RTRIM(value)) FROM STRING_SPLIT(@ecodes, ','))";
+            cmd.CommandText = $@"
+SELECT a.EmployeeId, e.Ecode, a.PunchTimeUtc, a.PunchType, a.Latitude, a.Longitude, a.Address, a.WithinGeofence,
+       {(hasRemarksCol ? "a.EmployeeRemarks" : "CAST(NULL AS NVARCHAR(500))")} AS EmployeeRemarks
+FROM dbo.AttendanceRecord a WITH (NOLOCK)
+JOIN dbo.tblEmployee e WITH (NOLOCK) ON e.EmployeeId = a.EmployeeId
+WHERE {filter}
+  AND CONVERT(DATE, a.PunchTimeUtc) BETWEEN @from AND @to
+ORDER BY e.Ecode, a.PunchTimeUtc;";
+            cmd.CommandType = CommandType.Text;
+            cmd.Parameters.Add(new SqlParameter("@ids", SqlDbType.NVarChar, -1) { Value = (object?)idCsv ?? DBNull.Value });
+            cmd.Parameters.Add(new SqlParameter("@ecodes", SqlDbType.NVarChar, -1) { Value = (object?)ecodeCsv ?? DBNull.Value });
+            cmd.Parameters.Add(new SqlParameter("@from", SqlDbType.Date) { Value = fromDate.Date });
+            cmd.Parameters.Add(new SqlParameter("@to", SqlDbType.Date) { Value = toDate.Date });
+
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                var p = new GeoPunchExportDto
+                {
+                    Ecode = r.IsDBNull(1) ? string.Empty : r.GetString(1),
+                    PunchTime = r.GetDateTime(2),
+                    PunchType = r.IsDBNull(3) ? 0 : r.GetInt32(3),
+                    Latitude = r.IsDBNull(4) ? null : r.GetDecimal(4),
+                    Longitude = r.IsDBNull(5) ? null : r.GetDecimal(5),
+                    Address = r.IsDBNull(6) ? null : r.GetString(6),
+                    WithinGeofence = !r.IsDBNull(7) && r.GetBoolean(7),
+                    EmployeeRemarks = r.IsDBNull(8) ? null : r.GetString(8),
+                };
+                result.Add((r.GetInt64(0), p, p.PunchTime, p.EmployeeRemarks));
+            }
+            return result;
+        }
+
+        private static async Task<List<(long EmployeeId, DateTime PunchTime, string? EmployeeRemarks)>> LoadGeoPunchesAsync(
+            DbConnection conn, IEnumerable<long>? employeeIds, IEnumerable<string>? ecodes,
+            DateTime fromDate, DateTime toDate, CancellationToken ct)
+            => (await LoadGeoPunchesCoreAsync(conn, employeeIds, ecodes, fromDate, toDate, ct))
+                .Select(x => (x.EmployeeId, x.PunchTime, x.EmployeeRemarks)).ToList();
+
         public async Task<(tblLocation office, int radiusMeters)?> GetActiveOfficeAsync(
         tblEmployee emp,
         CancellationToken ct = default)
@@ -1666,6 +1965,24 @@ namespace HRMSAPI.Implementation
                         ProofPath = proof
                     });
                 }
+            }
+
+            // Employee's Clock In / Clock Out remark (AttendanceRecord.EmployeeRemarks). The proc is
+            // left untouched, so attach it here, matched on (EmployeeId, PunchTimeUtc) -- the proc's
+            // detail rows carry the raw PunchTimeUtc.
+            await reader.DisposeAsync();
+            var allDetails = summaries.Where(s => s.Details != null).SelectMany(s => s.Details!).ToList();
+            if (allDetails.Count > 0)
+            {
+                var punches = await LoadGeoPunchesAsync(conn,
+                    allDetails.Select(d => d.EmployeeId).Distinct(), null,
+                    allDetails.Min(d => d.PunchTimeUtc).Date, allDetails.Max(d => d.PunchTimeUtc).Date, ct);
+                var remarkByPunch = punches
+                    .Where(p => p.EmployeeRemarks != null)
+                    .GroupBy(p => (p.EmployeeId, p.PunchTime))
+                    .ToDictionary(g => g.Key, g => g.First().EmployeeRemarks);
+                foreach (var d in allDetails)
+                    if (remarkByPunch.TryGetValue((d.EmployeeId, d.PunchTimeUtc), out var er)) d.EmployeeRemarks = er;
             }
 
             // The SP repeats @TotalRecords on every row of result-set #1; we captured it
@@ -2557,6 +2874,79 @@ namespace HRMSAPI.Implementation
             return punches;
         }
 
+        // dbo.prc_Daily_Attendance_range with @Ecode applied at every punch source. Punches are copied
+        // to #p (one small remote read per source); 5-minute duplicate removal, Punch1..12 pivot and
+        // TotalHours are the proc's own, unchanged.
+        private const string MultiPunchRangeByEcodeSql = @"
+SET NOCOUNT ON;
+CREATE TABLE #p (Machine_Company_Name nvarchar(100), E_code nvarchar(100), Attendance_Punch datetime);
+
+INSERT #p SELECT 'Saviour', cardno, officepunch
+FROM [192.168.151.31\MSSQLSERVER1].[savior].[dbo].Machinerawpunch
+WHERE CAST(officepunch AS DATE) BETWEEN @FromDate AND @ToDate AND cardno = @Ecode;
+
+INSERT #p SELECT 'Saviour', EmpCode, PunchDateTime
+FROM [192.168.151.31\MSSQLSERVER1].[savior].[dbo].Attendance
+WHERE CAST(PunchDateTime AS DATE) BETWEEN @FromDate AND @ToDate AND EmpCode = @Ecode;
+
+INSERT #p SELECT [Machine_Company_Name], [E_code], [Attendance_Punch]
+FROM [192.168.151.31\MSSQLSERVER1].[savior].[dbo].[vw_raw_attendance_data]
+WHERE CAST([Attendance_Punch] AS DATE) BETWEEN @FromDate AND @ToDate AND [E_code] = @Ecode;
+
+INSERT #p SELECT 'BIOMEX', Employeecode, Logdatetime
+FROM [192.168.151.25].[SmartOfficedb].[dbo].ATTLOG
+WHERE CAST(Logdatetime AS DATE) BETWEEN @FromDate AND @ToDate AND Employeecode = @Ecode;
+
+INSERT #p SELECT [Machine_Company_Name], [E_code], [Attendance_Punch]
+FROM [192.168.149.182].[matrix].[dbo].[vw_raw_attendance_data]
+WHERE CAST([Attendance_Punch] AS DATE) BETWEEN @FromDate AND @ToDate AND [E_code] = @Ecode;
+
+INSERT #p SELECT [Machine_Company_Name], [E_code], [Attendance_Punch]
+FROM [192.168.149.182].[etimetracklite1].[dbo].[vw_raw_attendance_data]
+WHERE CAST([Attendance_Punch] AS DATE) BETWEEN @FromDate AND @ToDate AND [E_code] = @Ecode;
+
+;WITH OrderedPunches AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY E_code, CAST(Attendance_Punch AS DATE) ORDER BY Attendance_Punch) AS rn
+    FROM #p
+),
+FilteredPunches AS (
+    SELECT p1.* FROM OrderedPunches p1
+    WHERE NOT EXISTS (
+        SELECT 1 FROM OrderedPunches p2
+        WHERE p2.E_code = p1.E_code
+          AND CAST(p2.Attendance_Punch AS DATE) = CAST(p1.Attendance_Punch AS DATE)
+          AND p2.rn < p1.rn
+          AND DATEDIFF(SECOND, p2.Attendance_Punch, p1.Attendance_Punch) < 300)
+),
+PunchCTE AS (
+    SELECT [E_code] AS UserID, CAST([Attendance_Punch] AS DATE) AS PDate, CAST([Attendance_Punch] AS TIME) AS [InTime],
+           'Punch' + CAST(ROW_NUMBER() OVER (PARTITION BY CAST([Attendance_Punch] AS DATE), [E_code]
+                                             ORDER BY CAST([Attendance_Punch] AS TIME)) AS VARCHAR) AS PunchNo
+    FROM FilteredPunches
+)
+SELECT UserID, PDate,
+    ISNULL([Punch1], '') AS [Punch1], ISNULL([Punch2], '') AS [Punch2], ISNULL([Punch3], '') AS [Punch3],
+    ISNULL([Punch4], '') AS [Punch4], ISNULL([Punch5], '') AS [Punch5], ISNULL([Punch6], '') AS [Punch6],
+    ISNULL([Punch7], '') AS [Punch7], ISNULL([Punch8], '') AS [Punch8], ISNULL([Punch9], '') AS [Punch9],
+    ISNULL([Punch10], '') AS [Punch10], ISNULL([Punch11], '') AS [Punch11], ISNULL([Punch12], '') AS [Punch12],
+    (CASE WHEN [Punch1] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch2] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch3] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch4] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch5] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch6] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch7] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch8] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch9] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch10] IS NOT NULL THEN 1 ELSE 0 END +
+     CASE WHEN [Punch11] IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN [Punch12] IS NOT NULL THEN 1 ELSE 0 END) AS NoOfPunches,
+    RIGHT('0' + CAST((ISNULL(DATEDIFF(MINUTE, [Punch1], [Punch2]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch3], [Punch4]), 0) +
+                      ISNULL(DATEDIFF(MINUTE, [Punch5], [Punch6]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch7], [Punch8]), 0) +
+                      ISNULL(DATEDIFF(MINUTE, [Punch9], [Punch10]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch11], [Punch12]), 0)) / 60 AS VARCHAR), 2)
+    + '.' +
+    RIGHT('0' + CAST((ISNULL(DATEDIFF(MINUTE, [Punch1], [Punch2]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch3], [Punch4]), 0) +
+                      ISNULL(DATEDIFF(MINUTE, [Punch5], [Punch6]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch7], [Punch8]), 0) +
+                      ISNULL(DATEDIFF(MINUTE, [Punch9], [Punch10]), 0) + ISNULL(DATEDIFF(MINUTE, [Punch11], [Punch12]), 0)) % 60 AS VARCHAR), 2) AS TotalHours
+FROM PunchCTE
+PIVOT (MAX([InTime]) FOR PunchNo IN ([Punch1], [Punch2], [Punch3], [Punch4], [Punch5], [Punch6],
+                                     [Punch7], [Punch8], [Punch9], [Punch10], [Punch11], [Punch12])) AS PivotTable
+ORDER BY UserID ASC, PDate ASC;";
+
         public async Task<List<MultiPunchAttendanceDto>> FetchPunchesRangeByEcodeAsync(DateTime fromDate, DateTime toDate, string ecode)
         {
             if (string.IsNullOrWhiteSpace(ecode))
@@ -2571,22 +2961,30 @@ namespace HRMSAPI.Implementation
             await connection.OpenAsync();
 
             using var command = connection.CreateCommand();
-            command.CommandText = "prc_Daily_Attendance_range";
-            command.CommandType = CommandType.StoredProcedure;
+            // Same output as dbo.prc_Daily_Attendance_range, which pulls every employee's punches from
+            // the 6 linked-server sources and filters by ECode only at the end (~50 s even for one day,
+            // 12-Nov-2026). Filtering at each source brings it to ~5 s. The proc is left unchanged.
+            command.CommandText = MultiPunchRangeByEcodeSql;
+            command.CommandType = CommandType.Text;
+            command.CommandTimeout = 300;
 
             var fromParam = command.CreateParameter();
             fromParam.ParameterName = "@FromDate";
+            fromParam.DbType = DbType.Date;
             fromParam.Value = fromDate.Date;
             command.Parameters.Add(fromParam);
 
             var toParam = command.CreateParameter();
             toParam.ParameterName = "@ToDate";
+            toParam.DbType = DbType.Date;
             toParam.Value = toDate.Date;
             command.Parameters.Add(toParam);
 
             var ecodeParam = command.CreateParameter();
             ecodeParam.ParameterName = "@Ecode";
-            ecodeParam.Value = ecode;
+            ecodeParam.DbType = DbType.String;
+            ecodeParam.Size = 50;
+            ecodeParam.Value = ecode.Trim();
             command.Parameters.Add(ecodeParam);
 
             using var reader = await command.ExecuteReaderAsync();
@@ -2623,6 +3021,33 @@ namespace HRMSAPI.Implementation
                     NoOfPunches = reader.IsDBNull(reader.GetOrdinal("NoOfPunches")) ? 0 : reader.GetInt32(reader.GetOrdinal("NoOfPunches")),
                     TotalHours = reader["TotalHours"]?.ToString() ?? "0.00"
                 });
+            }
+            await reader.CloseAsync();
+
+            // Store each punch was actually made at (the proc returns times only).
+            if (records.Count > 0 && connection is SqlConnection sqlConnection)
+            {
+                // Whole range live: the proc reads ATTLOG directly, so it has punches the saved table lacks.
+                var map = await PunchLocationLookup.LoadAsync(sqlConnection, new[] { ecode }, fromDate, toDate, liveWholeRange: true);
+                foreach (var r in records)
+                {
+                    var punches = new[] { r.Punch1, r.Punch2, r.Punch3, r.Punch4, r.Punch5, r.Punch6,
+                                          r.Punch7, r.Punch8, r.Punch9, r.Punch10, r.Punch11, r.Punch12 };
+                    var locs = new Dictionary<string, string>();
+                    string? first = null, last = null;
+                    for (var n = 0; n < punches.Length; n++)
+                    {
+                        var time = PunchLocationLookup.ParseTime(punches[n]);
+                        if (time == null) continue;
+                        var st = PunchLocationLookup.Find(map, r.UserId, r.PunchDate, time);
+                        if (n == 0) first = st;
+                        last = st;
+                        if (st != null) locs["Punch" + (n + 1)] = st;
+                    }
+                    r.PunchLocations = locs.Count > 0 ? locs : null;
+                    r.PunchInLocation = first;
+                    r.PunchOutLocation = r.NoOfPunches > 1 ? last : null;
+                }
             }
 
             return records;
@@ -2821,64 +3246,66 @@ namespace HRMSAPI.Implementation
             return (employees, employees.Count, pageNumber, 0, 0, 0, 0);
             //return (employees, total, currentPage, active, inactive, abscond, loc);
         }
-        public async Task<List<PunchFetchDto>> FetchPunchesRangeExcel(DateTime fromDate, DateTime toDate, string? ecode)
+        public async Task<List<PunchFetchDto>> FetchPunchesRangeExcel(DateTime fromDate, DateTime toDate, string? ecode, CancellationToken cancellationToken = default)
         {
             var punches = new List<PunchFetchDto>();
 
-            const string sql = @"
-        SELECT
-              EmpAttendanceId
-            , EmployeeId
-            , EmployeeName
-            , ECode
-            , AttendanceDate
-            , Machine_Type          AS MachineType
-            , DesignationName
-            , LocationName
-            , STCode
-            , DepartmentName
-            , ShiftName
-            , ShiftStartTime
-            , ShiftEndTime
-            , IsHoliday
-            , HolidayName
-            , PunchIn
-            , PunchOut
-            , Punch1
-            , Punch2
-            , Punch3
-            , Punch4
-            , Punch5
-            , Punch6
-            , Punch7
-            , Punch8
-            , Punch9
-            , Punch10
-            , Punch11
-            , Punch12
-            , ValidPunchCount
-            , RegularizePunchIn
-            , RegularizePuncOut
-            , IsRegularize
-            , IsOnLeave
-            , TotalWorkingMinutes
-            , LateMinutes
-            , EarlyMinutes
-            , Status
-            , TotalWorkingDays
-            , TotalMonthlyWorkingHours
-        FROM dbo.tbl_fn_GetMonthlyPunchesRange_productionnewnick_test WITH (NOLOCK)
-        WHERE AttendanceDate BETWEEN @FromDate AND @ToDate
-          AND (@ECode IS NULL OR ECode = @ECode);";
-
             using (var connection = _context.Database.GetDbConnection())
             {
-                await connection.OpenAsync();
+                await connection.OpenAsync(cancellationToken);
+
+                // Location enrichment is done SET-BASED in SQL: LEFT JOIN a per-day pivot of the saved
+                // punch-location table, with ST Code from the local Biomax map. This scales to any range
+                // (no in-memory dictionary). Guard so the export still works if those tables are absent.
+                bool hasLoc;
+                using (var chk = connection.CreateCommand())
+                {
+                    chk.CommandText = "SELECT CASE WHEN OBJECT_ID('dbo.tblAttendancePunchLocation') IS NOT NULL AND OBJECT_ID('dbo.tblBiomaxAttendanceLocationMap') IS NOT NULL THEN 1 ELSE 0 END";
+                    chk.CommandType = CommandType.Text;
+                    hasLoc = Convert.ToInt32(await chk.ExecuteScalarAsync(cancellationToken)) == 1;
+                }
+
+                var locSelect = "";
+                var locJoin = "";
+                if (hasLoc)
+                {
+                    // Show ONLY the mapped ST Code in the export columns (not the raw device location).
+                    var pivots = string.Join(",\n            ", Enumerable.Range(1, 12).Select(n =>
+                        $"MAX(CASE WHEN apl.PunchNo='Punch{n}' THEN bm.STCode END) AS Punch{n}Loc"));
+                    locSelect = ", " + string.Join(", ", Enumerable.Range(1, 12).Select(n => $"loc.Punch{n}Loc"));
+                    locJoin = $@"
+        LEFT JOIN (
+            SELECT apl.ECode, apl.AttendanceDate,
+            {pivots}
+            FROM dbo.tblAttendancePunchLocation apl
+            LEFT JOIN dbo.tblBiomaxAttendanceLocationMap bm
+                ON bm.DeviceLocation COLLATE DATABASE_DEFAULT = apl.PunchLocation COLLATE DATABASE_DEFAULT AND bm.IsDeleted = 0
+            WHERE apl.AttendanceDate BETWEEN @FromDate AND @ToDate
+              AND (@ECode IS NULL OR apl.ECode = @ECode)
+              AND apl.PunchLocation IS NOT NULL
+            GROUP BY apl.ECode, apl.AttendanceDate
+        ) loc ON loc.ECode COLLATE DATABASE_DEFAULT = p.ECode COLLATE DATABASE_DEFAULT
+             AND loc.AttendanceDate = CAST(p.AttendanceDate AS date)";
+                }
+
+                var sql = $@"
+        SELECT
+              p.EmpAttendanceId, p.EmployeeId, p.EmployeeName, p.ECode, p.AttendanceDate,
+              p.Machine_Type AS MachineType, p.DesignationName, p.LocationName, p.STCode, p.DepartmentName,
+              p.ShiftName, p.ShiftStartTime, p.ShiftEndTime, p.IsHoliday, p.HolidayName, p.PunchIn, p.PunchOut,
+              p.Punch1, p.Punch2, p.Punch3, p.Punch4, p.Punch5, p.Punch6, p.Punch7, p.Punch8, p.Punch9,
+              p.Punch10, p.Punch11, p.Punch12, p.ValidPunchCount, p.RegularizePunchIn, p.RegularizePuncOut,
+              p.IsRegularize, p.IsOnLeave, p.TotalWorkingMinutes, p.LateMinutes, p.EarlyMinutes, p.Status,
+              p.TotalWorkingDays, p.TotalMonthlyWorkingHours{locSelect}
+        FROM dbo.tbl_fn_GetMonthlyPunchesRange_productionnewnick_test AS p WITH (NOLOCK){locJoin}
+        WHERE p.AttendanceDate BETWEEN @FromDate AND @ToDate
+          AND (@ECode IS NULL OR p.ECode = @ECode);";
 
                 using (var command = connection.CreateCommand())
                 {
                     command.CommandText = sql;
                     command.CommandType = CommandType.Text;
+                    command.CommandTimeout = 600;
 
                     var fromDateParam = command.CreateParameter();
                     fromDateParam.ParameterName = "@FromDate";
@@ -2895,7 +3322,7 @@ namespace HRMSAPI.Implementation
                     ecodeParam.Value = string.IsNullOrWhiteSpace(ecode) ? DBNull.Value : (object)ecode;
                     command.Parameters.Add(ecodeParam);
 
-                    using (var reader = await command.ExecuteReaderAsync())
+                    using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                     {
                         TimeSpan? ReadNullableTimeSpan(string columnName)
                         {
@@ -2926,7 +3353,24 @@ namespace HRMSAPI.Implementation
                             return string.IsNullOrEmpty(s) ? "00:00:00" : s;
                         }
 
-                        while (await reader.ReadAsync())
+                        Dictionary<string, string> ReadLocs()
+                        {
+                            var d = new Dictionary<string, string>();
+                            for (int n = 1; n <= 12; n++)
+                            {
+                                int ord;
+                                try { ord = reader.GetOrdinal("Punch" + n + "Loc"); }
+                                catch { continue; }
+                                if (!reader.IsDBNull(ord))
+                                {
+                                    var s = reader.GetValue(ord)?.ToString();
+                                    if (!string.IsNullOrWhiteSpace(s)) d["Punch" + n] = s;
+                                }
+                            }
+                            return d;
+                        }
+
+                        while (await reader.ReadAsync(cancellationToken))
                         {
                             punches.Add(new PunchFetchDto
                             {
@@ -2980,7 +3424,10 @@ namespace HRMSAPI.Implementation
                                 // In your old code you collapsed numeric(38,1) → int days
                                 TotalWorkingDays = reader.IsDBNull(reader.GetOrdinal("TotalWorkingDays"))
                                     ? 0
-                                    : Convert.ToInt32(Math.Round(Convert.ToDouble(reader["TotalWorkingDays"])))
+                                    : Convert.ToInt32(Math.Round(Convert.ToDouble(reader["TotalWorkingDays"]))),
+
+                                // Per-punch device location (+ ST Code), joined set-based in the SQL above.
+                                PunchLocations = hasLoc ? ReadLocs() : null
                             });
                         }
                     }
@@ -2988,6 +3435,232 @@ namespace HRMSAPI.Implementation
             }
 
             return punches;
+        }
+
+        // Streaming Excel export (OpenXmlWriter + SqlDataReader) — constant memory, scales to
+        // hundreds of thousands of rows. Writes the .xlsx directly to <filePath>. Same columns as
+        // FetchPunchesRangeExcel's export, plus 12 "PunchN Location" columns showing the mapped ST Code.
+        public async Task StreamPunchesRangeExcelAsync(DateTime fromDate, DateTime toDate, string? ecode, string filePath, CancellationToken cancellationToken = default)
+        {
+            var cs = _configuration.GetConnectionString("DefaultConnection");
+            using var connection = new SqlConnection(cs);
+            await connection.OpenAsync(cancellationToken);
+
+            // Decide the punch-location source:
+            //   - "live": ATTLOG linked server (192.168.151.25) is reachable (PROD) -> resolve locations
+            //             live from ATTLOG, so the export works even when the saved table is empty.
+            //   - "saved": no linked server (DEV) but the pre-populated saved table exists -> use it.
+            //   - "none": neither -> no location columns.
+            // Both paths require the Biomax map to translate device location -> ST Code.
+            bool hasBiomax, hasSavedTbl, hasAttlogLinked;
+            using (var chk = connection.CreateCommand())
+            {
+                chk.CommandText = @"SELECT
+                    CASE WHEN OBJECT_ID('dbo.tblBiomaxAttendanceLocationMap') IS NOT NULL THEN 1 ELSE 0 END,
+                    CASE WHEN OBJECT_ID('dbo.tblAttendancePunchLocation') IS NOT NULL THEN 1 ELSE 0 END,
+                    CASE WHEN EXISTS (SELECT 1 FROM sys.servers WHERE name = '192.168.151.25') THEN 1 ELSE 0 END";
+                using var rr = await chk.ExecuteReaderAsync(cancellationToken);
+                await rr.ReadAsync(cancellationToken);
+                hasBiomax = rr.GetInt32(0) == 1;
+                hasSavedTbl = rr.GetInt32(1) == 1;
+                hasAttlogLinked = rr.GetInt32(2) == 1;
+            }
+            string locMode = (hasBiomax && hasAttlogLinked) ? "live"
+                           : (hasBiomax && hasSavedTbl) ? "saved" : "none";
+
+            var headers = new List<string>
+            {
+                "EmployeeName","ECode","DesignationName","LocationName","STCode","DepartmentName",
+                "SubDepartment1","SubDepartment2","SubDepartment3","MachineType",
+                "AttendanceDate","Punch1","Punch2","Punch3","Punch4","Punch5","Punch6","Punch7","Punch8","Punch9",
+                "Punch10","Punch11","Punch12","PunchIn","PunchOut","TotalWorkingMinutes","LateMinutes","EarlyMinutes",
+                "TotalMonthlyWorkingHours","Status","RegularizePunchIn","RegularizePunchOut","IsRegularize","TotalWorkingDays"
+            };
+
+            var preamble = "";
+            var locSelect = "";
+            var locJoin = "";
+            if (locMode != "none")
+            {
+                // Shared pivot: inner subquery yields (ECode, AttendanceDate, PunchNo, DeviceLocation,
+                // STCode, STName) as alias x. Each punch expands to 3 columns: device Location Name,
+                // ST Code, and ST Name (store name from tblLocation).
+                var pivots = string.Join(",\n                ", Enumerable.Range(1, 12).SelectMany(n => new[]
+                {
+                    $"MAX(CASE WHEN x.PunchNo='Punch{n}' THEN x.DeviceLocation END) AS Punch{n}LocName",
+                    $"MAX(CASE WHEN x.PunchNo='Punch{n}' THEN x.STCode END) AS Punch{n}StCode",
+                    $"MAX(CASE WHEN x.PunchNo='Punch{n}' THEN x.STName END) AS Punch{n}StName"
+                }));
+                locSelect = ", " + string.Join(", ", Enumerable.Range(1, 12).SelectMany(n => new[]
+                {
+                    $"loc.Punch{n}LocName", $"loc.Punch{n}StCode", $"loc.Punch{n}StName"
+                }));
+                for (int n = 1; n <= 12; n++)
+                {
+                    headers.Add($"Punch{n} Location Name");
+                    headers.Add($"Punch{n} ST Code");
+                    headers.Add($"Punch{n} ST Name");
+                }
+
+                if (locMode == "saved")
+                {
+                    locJoin = $@"
+        LEFT JOIN (
+            SELECT x.ECode, x.AttendanceDate,
+                {pivots}
+            FROM (
+                SELECT apl.ECode, apl.AttendanceDate, apl.PunchNo,
+                       apl.PunchLocation AS DeviceLocation, bm.STCode, ln.LocationName AS STName
+                FROM dbo.tblAttendancePunchLocation apl
+                LEFT JOIN dbo.tblBiomaxAttendanceLocationMap bm
+                    ON bm.DeviceLocation COLLATE DATABASE_DEFAULT = apl.PunchLocation COLLATE DATABASE_DEFAULT AND bm.IsDeleted = 0
+                LEFT JOIN dbo.tblLocation ln
+                    ON ln.STCode COLLATE DATABASE_DEFAULT = bm.STCode COLLATE DATABASE_DEFAULT AND ISNULL(ln.IsDeleted, 0) = 0
+                WHERE apl.AttendanceDate BETWEEN @FromDate AND @ToDate
+                  AND (@ECode IS NULL OR apl.ECode = @ECode)
+                  AND apl.PunchLocation IS NOT NULL
+            ) x
+            GROUP BY x.ECode, x.AttendanceDate
+        ) loc ON loc.ECode COLLATE DATABASE_DEFAULT = p.ECode COLLATE DATABASE_DEFAULT
+             AND loc.AttendanceDate = CAST(p.AttendanceDate AS date)";
+                }
+                else // live
+                {
+                    // Pull the range's ATTLOG rows into a session #temp once (fast single remote scan),
+                    // then match each of the 12 punch times to its device location and map to ST Code.
+                    preamble = @"
+        SELECT Employeecode, Logdatetime, Location INTO #att
+        FROM [192.168.151.25].[SmartOfficedb].[dbo].ATTLOG
+        WHERE Logdatetime >= @FromDate AND Logdatetime < DATEADD(DAY, 1, @ToDate);
+        CREATE CLUSTERED INDEX IX_att ON #att(Employeecode, Logdatetime);";
+                    locJoin = $@"
+        LEFT JOIN (
+            SELECT x.ECode, x.AttendanceDate,
+                {pivots}
+            FROM (
+                SELECT s.ECode, CAST(s.AttendanceDate AS date) AS AttendanceDate, u.PunchNo,
+                       a.Location AS DeviceLocation, bm.STCode, ln.LocationName AS STName
+                FROM dbo.tbl_fn_GetMonthlyPunchesRange_productionnewnick_test AS s WITH (NOLOCK)
+                CROSS APPLY (VALUES
+                    ('Punch1',s.Punch1),('Punch2',s.Punch2),('Punch3',s.Punch3),('Punch4',s.Punch4),
+                    ('Punch5',s.Punch5),('Punch6',s.Punch6),('Punch7',s.Punch7),('Punch8',s.Punch8),
+                    ('Punch9',s.Punch9),('Punch10',s.Punch10),('Punch11',s.Punch11),('Punch12',s.Punch12)
+                ) u(PunchNo, PunchTime)
+                LEFT JOIN #att a
+                    ON a.Employeecode COLLATE DATABASE_DEFAULT = s.ECode COLLATE DATABASE_DEFAULT
+                   AND CAST(a.Logdatetime AS date) = CAST(s.AttendanceDate AS date)
+                   AND CONVERT(varchar(8), a.Logdatetime, 108) = u.PunchTime
+                LEFT JOIN dbo.tblBiomaxAttendanceLocationMap bm
+                    ON bm.DeviceLocation COLLATE DATABASE_DEFAULT = a.Location COLLATE DATABASE_DEFAULT AND bm.IsDeleted = 0
+                LEFT JOIN dbo.tblLocation ln
+                    ON ln.STCode COLLATE DATABASE_DEFAULT = bm.STCode COLLATE DATABASE_DEFAULT AND ISNULL(ln.IsDeleted, 0) = 0
+                WHERE s.AttendanceDate BETWEEN @FromDate AND @ToDate
+                  AND (@ECode IS NULL OR s.ECode = @ECode)
+                  AND u.PunchTime IS NOT NULL AND u.PunchTime <> '' AND u.PunchTime <> '00:00:00'
+            ) x
+            GROUP BY x.ECode, x.AttendanceDate
+        ) loc ON loc.ECode COLLATE DATABASE_DEFAULT = p.ECode COLLATE DATABASE_DEFAULT
+             AND loc.AttendanceDate = CAST(p.AttendanceDate AS date)";
+                }
+            }
+
+            // SELECT columns in the SAME order as the headers above (AttendanceDate pre-formatted as text).
+            var sql = $@"
+        SET NOCOUNT ON;{preamble}
+        SELECT
+              p.EmployeeName, p.ECode, p.DesignationName, p.LocationName, p.STCode, p.DepartmentName,
+              sd1.SubDepartmentName AS SubDepartment1, sd2.SubDepartmentName AS SubDepartment2, sd3.SubDepartmentName AS SubDepartment3,
+              p.Machine_Type AS MachineType, CONVERT(varchar(10), p.AttendanceDate, 23) AS AttendanceDate,
+              p.Punch1, p.Punch2, p.Punch3, p.Punch4, p.Punch5, p.Punch6, p.Punch7, p.Punch8, p.Punch9,
+              p.Punch10, p.Punch11, p.Punch12, p.PunchIn, p.PunchOut, p.TotalWorkingMinutes, p.LateMinutes,
+              p.EarlyMinutes, p.TotalMonthlyWorkingHours, p.Status, p.RegularizePunchIn, p.RegularizePuncOut,
+              p.IsRegularize, p.TotalWorkingDays{locSelect}
+        FROM dbo.tbl_fn_GetMonthlyPunchesRange_productionnewnick_test AS p WITH (NOLOCK)
+        LEFT JOIN dbo.tblEmployee e WITH (NOLOCK) ON e.EmployeeId = p.EmployeeId
+        LEFT JOIN dbo.tblSubDepartment sd1 ON sd1.SubDepartmentId = e.SubDepartmentId1
+        LEFT JOIN dbo.tblSubDepartment sd2 ON sd2.SubDepartmentId = e.SubDepartmentId2
+        LEFT JOIN dbo.tblSubDepartment sd3 ON sd3.SubDepartmentId = e.SubDepartmentId3{locJoin}
+        WHERE p.AttendanceDate BETWEEN @FromDate AND @ToDate
+          AND (@ECode IS NULL OR p.ECode = @ECode);";
+
+            using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            command.CommandTimeout = 1800;
+            var pf = command.CreateParameter(); pf.ParameterName = "@FromDate"; pf.Value = fromDate; command.Parameters.Add(pf);
+            var pt = command.CreateParameter(); pt.ParameterName = "@ToDate"; pt.Value = toDate; command.Parameters.Add(pt);
+            var pe = command.CreateParameter(); pe.ParameterName = "@ECode"; pe.Value = string.IsNullOrWhiteSpace(ecode) ? (object)DBNull.Value : ecode; command.Parameters.Add(pe);
+
+            using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            int fieldCount = reader.FieldCount;
+
+            using var doc = SpreadsheetDocument.Create(filePath, SpreadsheetDocumentType.Workbook);
+            var wbPart = doc.AddWorkbookPart();
+            var wsPart = wbPart.AddNewPart<WorksheetPart>();
+
+            // Write the worksheet XML BY HAND straight to the part stream — the fastest path for
+            // hundreds of thousands of rows (OpenXmlWriter's per-cell object serialization is the
+            // real bottleneck). Inline strings; empty cells collapse to <c/>; values XML-escaped.
+            using (var sw = new System.IO.StreamWriter(wsPart.GetStream(System.IO.FileMode.Create), new System.Text.UTF8Encoding(false), 1 << 20))
+            {
+                sw.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+                sw.Write("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>");
+
+                sw.Write("<row>");
+                foreach (var htxt in headers)
+                {
+                    sw.Write("<c t=\"str\"><v>");
+                    WriteXmlEscaped(sw, htxt);
+                    sw.Write("</v></c>");
+                }
+                sw.Write("</row>");
+
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    sw.Write("<row>");
+                    for (int i = 0; i < fieldCount; i++)
+                    {
+                        var val = reader.IsDBNull(i) ? "" : (reader.GetValue(i)?.ToString() ?? "");
+                        if (val.Length == 0 || val == "00:00:00") { sw.Write("<c/>"); continue; }
+                        sw.Write("<c t=\"str\"><v>");
+                        WriteXmlEscaped(sw, val);
+                        sw.Write("</v></c>");
+                    }
+                    sw.Write("</row>");
+                }
+
+                sw.Write("</sheetData></worksheet>");
+            }
+
+            wbPart.Workbook = new Workbook();
+            var sheets = wbPart.Workbook.AppendChild(new Sheets());
+            sheets.Append(new Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = 1U, Name = "Punches" });
+            wbPart.Workbook.Save();
+        }
+
+        // Fast XML text escaping. Fast path: most values have no special chars, so write the whole
+        // string in one call (avoids per-char Write overhead on hundreds of millions of chars).
+        private static void WriteXmlEscaped(System.IO.TextWriter w, string s)
+        {
+            bool clean = true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '&' || c == '<' || c == '>' || c < 0x20) { clean = false; break; }
+            }
+            if (clean) { w.Write(s); return; }
+
+            foreach (var ch in s)
+            {
+                switch (ch)
+                {
+                    case '&': w.Write("&amp;"); break;
+                    case '<': w.Write("&lt;"); break;
+                    case '>': w.Write("&gt;"); break;
+                    default:
+                        if (ch >= 0x20 || ch == '\t' || ch == '\n' || ch == '\r') w.Write(ch);
+                        break;
+                }
+            }
         }
 
         #endregion
@@ -3782,6 +4455,13 @@ namespace HRMSAPI.Implementation
                     return reader.IsDBNull(i) ? 0 : reader.GetInt32(i);
                 }
 
+                // ProofPaths is a later addition to usp_GetGeoAttendanceByRange. Read it
+                // tolerantly so an environment still running the older proc exports fine
+                // (blank proof column) instead of failing outright on GetOrdinal.
+                var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < reader.FieldCount; i++) cols.Add(reader.GetName(i));
+                string? GetStrOpt(string col) => cols.Contains(col) ? GetStr(col) : null;
+
                 while (await reader.ReadAsync(ct))
                 {
                     rows.Add(new GeoAttendanceExportDto
@@ -3789,6 +4469,9 @@ namespace HRMSAPI.Implementation
                         Ecode = GetStr("Ecode"),
                         EmployeeName = GetStr("EmployeeName"),
                         DepartmentName = GetStr("DepartmentName"),
+                        SubDepartment1 = GetStrOpt("SubDepartment1"),
+                        SubDepartment2 = GetStrOpt("SubDepartment2"),
+                        SubDepartment3 = GetStrOpt("SubDepartment3"),
                         DesignationName = GetStr("DesignationName"),
                         LocationName = GetStr("LocationName"),
                         STCode = GetStr("STCode"),
@@ -3809,25 +4492,178 @@ namespace HRMSAPI.Implementation
                         MasterApprovalOn = GetDt("MasterApprovalOn"),
                         MasterRemarks = GetStr("MasterRemarks"),
                         FinalStatus = GetStr("FinalStatus"),
+                        ProofPaths = GetStrOpt("ProofPaths"),
                     });
                 }
             }
 
+            // GeoAttendanceApproval.ManagerApproverId / MasterApproverId store the approver's
+            // EmployeeId (e.g. "149733"), but the report columns are labelled "Manager Approver"
+            // / "Master Approver" and readers expect an ecode. Resolve them to ecodes in a single
+            // round-trip on the connection we already have open.
+            //
+            // Anything that does not parse as a number is left untouched (already an ecode), and
+            // an id that resolves to nothing keeps its original value rather than going blank --
+            // losing the raw id would make the row impossible to trace back.
+            var approverIds = rows
+                .SelectMany(r => new[] { r.ManagerApproverId, r.MasterApproverId })
+                .Where(s => !string.IsNullOrWhiteSpace(s) && long.TryParse(s, out _))
+                .Select(s => long.Parse(s!))
+                .Distinct()
+                .ToList();
+
+            if (approverIds.Count > 0)
+            {
+                var ecodeById = new Dictionary<string, string>(StringComparer.Ordinal);
+
+                await using (var ecodeCmd = conn.CreateCommand())
+                {
+                    // Parameterised IN list -- ids are already proven numeric by TryParse above,
+                    // but keep them as parameters so this can never become string-concatenated SQL.
+                    var names = new List<string>(approverIds.Count);
+                    for (int i = 0; i < approverIds.Count; i++)
+                    {
+                        var p = $"@apr{i}";
+                        names.Add(p);
+                        ecodeCmd.Parameters.Add(new SqlParameter(p, SqlDbType.BigInt) { Value = approverIds[i] });
+                    }
+
+                    ecodeCmd.CommandText =
+                        $"SELECT EmployeeId, Ecode FROM dbo.tblEmployee WHERE EmployeeId IN ({string.Join(",", names)})";
+                    ecodeCmd.CommandType = CommandType.Text;
+
+                    await using var ecodeReader = await ecodeCmd.ExecuteReaderAsync(ct);
+                    while (await ecodeReader.ReadAsync(ct))
+                    {
+                        if (ecodeReader.IsDBNull(1)) continue;
+                        ecodeById[ecodeReader.GetInt64(0).ToString()] = ecodeReader.GetString(1);
+                    }
+                }
+
+                string? ToEcode(string? approverId) =>
+                    !string.IsNullOrWhiteSpace(approverId) && ecodeById.TryGetValue(approverId!, out var ec)
+                        ? ec
+                        : approverId;
+
+                foreach (var r in rows)
+                {
+                    r.ManagerApproverId = ToEcode(r.ManagerApproverId);
+                    r.MasterApproverId = ToEcode(r.MasterApproverId);
+                }
+            }
+
+            // Proof files are static content under the API's own wwwroot, so links are
+            // built off the request host -- the same assumption the on-screen Geofence
+            // "Proof" column makes (it uses the axios baseURL). Set
+            // Reports:AttendanceProofBaseUrl to override when the files are served from
+            // a different host than the one handling this export.
+            var configuredProofBase = _configuration?["Reports:AttendanceProofBaseUrl"];
+            string proofBaseUrl;
+            if (!string.IsNullOrWhiteSpace(configuredProofBase))
+            {
+                proofBaseUrl = configuredProofBase;
+            }
+            else
+            {
+                var request = _httpContextAccessor.HttpContext?.Request;
+                proofBaseUrl = request != null ? $"{request.Scheme}://{request.Host}/" : string.Empty;
+            }
+            proofBaseUrl = proofBaseUrl.TrimEnd('/');
+
+            // 'GeoLocationAttendanceProof/2026/Jul/29/1234/selfie_290720261530123.jpg'
+            //   -> 'https://host/GeoLocationAttendanceProof/2026/Jul/29/1234/selfie_...jpg'
+            List<string> BuildProofUrls(string? pipeSeparated)
+            {
+                var urls = new List<string>();
+                if (string.IsNullOrWhiteSpace(pipeSeparated)) return urls;
+
+                foreach (var raw in pipeSeparated.Split('|', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var path = raw.Trim();
+                    if (path.Length == 0) continue;
+
+                    string url;
+                    if (path.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                        || path.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        url = path;
+                    }
+                    else
+                    {
+                        var normalized = path.Replace('\\', '/').TrimStart('/');
+                        var encoded = string.Join("/",
+                            normalized.Split('/').Select(Uri.EscapeDataString));
+                        url = string.IsNullOrEmpty(proofBaseUrl) ? normalized : $"{proofBaseUrl}/{encoded}";
+                    }
+
+                    if (!urls.Contains(url)) urls.Add(url);
+                }
+                return urls;
+            }
+
+            // Punch-level data for the report (24-Nov-2026): date + time, coordinates, location
+            // (address captured at the punch) and the employee's Clock In / Clock Out remark.
+            // One query for every employee in the export, then grouped per (Ecode, PunchDate).
+            var punchesByDay = new Dictionary<(string, DateTime), List<GeoPunchExportDto>>();
+            if (rows.Count > 0)
+            {
+                var punchRows = await LoadGeoPunchesCoreAsync(conn, null, rows.Select(r => r.Ecode ?? ""), startDate, endDate, ct);
+                foreach (var g in punchRows.Select(x => x.Punch)
+                             .GroupBy(p => (p.Ecode.ToUpperInvariant(), p.PunchTime.Date)))
+                    punchesByDay[g.Key] = g.OrderBy(p => p.PunchTime).ToList();
+            }
+            List<GeoPunchExportDto> PunchesOf(GeoAttendanceExportDto r) =>
+                punchesByDay.TryGetValue(((r.Ecode ?? "").ToUpperInvariant(), r.PunchDate.Date), out var l) ? l : new List<GeoPunchExportDto>();
+            static string Coords(GeoPunchExportDto? p) =>
+                p?.Latitude == null || p.Longitude == null ? "" : $"{p.Latitude.Value:0.######}, {p.Longitude.Value:0.######}";
+            static string MapUrl(GeoPunchExportDto p) =>
+                $"https://www.google.com/maps?q={p.Latitude!.Value.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)},{p.Longitude!.Value.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)}";
+            static string GeoText(GeoPunchExportDto? p) => p == null ? "" : p.WithinGeofence ? "Inside" : "Outside";
+            static string TypeText(int t) => t == 1 ? "Clock In" : t == 2 ? "Clock Out" : t.ToString();
+            void SetCoords(IXLCell cell, GeoPunchExportDto? p)
+            {
+                cell.Value = Coords(p);
+                if (p?.Latitude == null || p.Longitude == null) return;
+                cell.SetHyperlink(new XLHyperlink(MapUrl(p)));
+                cell.Style.Font.FontColor = XLColor.Blue;
+                cell.Style.Font.Underline = XLFontUnderlineValues.Single;
+            }
+
+            // Excel allows only one hyperlink per cell, so a punch day with several
+            // proofs gets one column per file -- every URL stays clickable. Width is
+            // driven by the widest row in this result set (observed max 5), capped so a
+            // freak row cannot blow the sheet out sideways.
+            const int ProofColumnCap = 10;
+            var proofUrlsByRow = rows.Select(r => BuildProofUrls(r.ProofPaths)).ToList();
+            var widestRow = proofUrlsByRow.Count > 0 ? proofUrlsByRow.Max(u => u.Count) : 0;
+            var proofColumnCount = Math.Clamp(widestRow, 1, ProofColumnCap);
+
             using var workbook = new XLWorkbook();
             var ws = workbook.Worksheets.Add("GeoAttendance");
 
-            var headers = new[]
+            var headers = new List<string>
             {
-                "Ecode", "Employee Name", "Department", "Designation", "Location", "ST Code",
+                "Ecode", "Employee Name",
+                "Department", "Sub Department 1", "Sub Department 2", "Sub Department 3",
+                "Designation", "Location", "ST Code",
                 "RM Ecode", "Reporting Manager",
                 "Punch Date", "Punch Count", "Punch In Count", "Punch Out Count",
                 "First Punch (UTC)", "Last Punch (UTC)",
+                "Clock In Date & Time", "Clock In Coordinates", "Clock In Location (Address)", "Clock In Geofence", "Clock In Remarks",
+                "Clock Out Date & Time", "Clock Out Coordinates", "Clock Out Location (Address)", "Clock Out Geofence", "Clock Out Remarks",
                 "Manager Status", "Manager Approver", "Manager Approved On", "Manager Remarks",
                 "Master Status", "Master Approver", "Master Approved On", "Master Remarks",
                 "Final Status"
             };
+            // Derived, not hardcoded: the proof block always starts one past the last
+            // data column, so inserting a column above cannot desync the two.
+            var firstProofColumn = headers.Count + 1;
+            for (int p = 0; p < proofColumnCount; p++)
+            {
+                headers.Add(proofColumnCount == 1 ? "Proof File URL" : $"Proof File URL {p + 1}");
+            }
 
-            for (int i = 0; i < headers.Length; i++)
+            for (int i = 0; i < headers.Count; i++)
             {
                 ws.Cell(1, i + 1).Value = headers[i];
                 ws.Cell(1, i + 1).Style.Font.Bold = true;
@@ -3838,32 +4674,131 @@ namespace HRMSAPI.Implementation
             {
                 var r = rows[i];
                 var row = i + 2;
-                ws.Cell(row, 1).Value = r.Ecode ?? "";
-                ws.Cell(row, 2).Value = r.EmployeeName ?? "";
-                ws.Cell(row, 3).Value = r.DepartmentName ?? "";
-                ws.Cell(row, 4).Value = r.DesignationName ?? "";
-                ws.Cell(row, 5).Value = r.LocationName ?? "";
-                ws.Cell(row, 6).Value = r.STCode ?? "";
-                ws.Cell(row, 7).Value = r.ReportingManagerEcode ?? "";
-                ws.Cell(row, 8).Value = r.ReportingManagerName ?? "";
-                ws.Cell(row, 9).Value = r.PunchDate != DateTime.MinValue ? r.PunchDate.ToString("yyyy-MM-dd") : "";
-                ws.Cell(row, 10).Value = r.PunchCount;
-                ws.Cell(row, 11).Value = r.PunchInCount;
-                ws.Cell(row, 12).Value = r.PunchOutCount;
-                ws.Cell(row, 13).Value = r.FirstPunchUtc.HasValue ? r.FirstPunchUtc.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
-                ws.Cell(row, 14).Value = r.LastPunchUtc.HasValue ? r.LastPunchUtc.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
-                ws.Cell(row, 15).Value = r.ManagerStatus ?? "";
-                ws.Cell(row, 16).Value = r.ManagerApproverId ?? "";
-                ws.Cell(row, 17).Value = r.ManagerApprovalOn.HasValue ? r.ManagerApprovalOn.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
-                ws.Cell(row, 18).Value = r.ManagerRemarks ?? "";
-                ws.Cell(row, 19).Value = r.MasterStatus ?? "";
-                ws.Cell(row, 20).Value = r.MasterApproverId ?? "";
-                ws.Cell(row, 21).Value = r.MasterApprovalOn.HasValue ? r.MasterApprovalOn.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
-                ws.Cell(row, 22).Value = r.MasterRemarks ?? "";
-                ws.Cell(row, 23).Value = r.FinalStatus ?? "";
+
+                // Written in header order via a running counter so the two lists cannot
+                // drift apart when a column is added.
+                var c = 1;
+                ws.Cell(row, c++).Value = r.Ecode ?? "";
+                ws.Cell(row, c++).Value = r.EmployeeName ?? "";
+                ws.Cell(row, c++).Value = r.DepartmentName ?? "";
+                ws.Cell(row, c++).Value = r.SubDepartment1 ?? "";
+                ws.Cell(row, c++).Value = r.SubDepartment2 ?? "";
+                ws.Cell(row, c++).Value = r.SubDepartment3 ?? "";
+                ws.Cell(row, c++).Value = r.DesignationName ?? "";
+                ws.Cell(row, c++).Value = r.LocationName ?? "";
+                ws.Cell(row, c++).Value = r.STCode ?? "";
+                ws.Cell(row, c++).Value = r.ReportingManagerEcode ?? "";
+                ws.Cell(row, c++).Value = r.ReportingManagerName ?? "";
+                ws.Cell(row, c++).Value = r.PunchDate != DateTime.MinValue ? r.PunchDate.ToString("yyyy-MM-dd") : "";
+                ws.Cell(row, c++).Value = r.PunchCount;
+                ws.Cell(row, c++).Value = r.PunchInCount;
+                ws.Cell(row, c++).Value = r.PunchOutCount;
+                ws.Cell(row, c++).Value = r.FirstPunchUtc.HasValue ? r.FirstPunchUtc.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
+                ws.Cell(row, c++).Value = r.LastPunchUtc.HasValue ? r.LastPunchUtc.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
+                // first Clock In and last Clock Out of the day
+                var dayPunches = PunchesOf(r);
+                var firstIn = dayPunches.FirstOrDefault(p => p.PunchType == 1);
+                var lastOut = dayPunches.LastOrDefault(p => p.PunchType == 2);
+                foreach (var p in new[] { firstIn, lastOut })
+                {
+                    ws.Cell(row, c++).Value = p == null ? "" : p.PunchTime.ToString("yyyy-MM-dd HH:mm:ss");
+                    SetCoords(ws.Cell(row, c++), p);
+                    ws.Cell(row, c++).Value = p?.Address ?? "";
+                    ws.Cell(row, c++).Value = GeoText(p);
+                    ws.Cell(row, c++).Value = p?.EmployeeRemarks ?? "";
+                }
+                ws.Cell(row, c++).Value = r.ManagerStatus ?? "";
+                ws.Cell(row, c++).Value = r.ManagerApproverId ?? "";
+                ws.Cell(row, c++).Value = r.ManagerApprovalOn.HasValue ? r.ManagerApprovalOn.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
+                ws.Cell(row, c++).Value = r.ManagerRemarks ?? "";
+                ws.Cell(row, c++).Value = r.MasterStatus ?? "";
+                ws.Cell(row, c++).Value = r.MasterApproverId ?? "";
+                ws.Cell(row, c++).Value = r.MasterApprovalOn.HasValue ? r.MasterApprovalOn.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
+                ws.Cell(row, c++).Value = r.MasterRemarks ?? "";
+                ws.Cell(row, c++).Value = r.FinalStatus ?? "";
+
+                var proofUrls = proofUrlsByRow[i];
+                for (int p = 0; p < proofColumnCount; p++)
+                {
+                    var proofCell = ws.Cell(row, firstProofColumn + p);
+                    if (p >= proofUrls.Count)
+                    {
+                        proofCell.Value = "";
+                        continue;
+                    }
+
+                    // Only reachable if a row exceeds ProofColumnCap: the last column
+                    // absorbs the overflow so no proof is silently dropped.
+                    var isLastColumn = p == proofColumnCount - 1;
+                    var overflow = isLastColumn && proofUrls.Count > proofColumnCount;
+
+                    proofCell.Value = overflow
+                        ? string.Join(Environment.NewLine, proofUrls.Skip(p))
+                        : proofUrls[p];
+                    if (overflow) proofCell.Style.Alignment.WrapText = true;
+
+                    proofCell.SetHyperlink(new XLHyperlink(proofUrls[p]));
+                    proofCell.Style.Font.FontColor = XLColor.Blue;
+                    proofCell.Style.Font.Underline = XLFontUnderlineValues.Single;
+                }
             }
 
             ws.ColumnsUsed().AdjustToContents();
+            // AdjustToContents on a full proof URL makes the sheet unusably wide -- cap
+            // the proof columns so the leading data columns stay on screen.
+            for (int p = 0; p < proofColumnCount; p++)
+            {
+                var col = ws.Column(firstProofColumn + p);
+                col.Width = Math.Min(col.Width, 60);
+            }
+            // keep the long address columns readable
+            for (int h = 0; h < headers.Count; h++)
+                if (headers[h].Contains("(Address)")) ws.Column(h + 1).Width = Math.Min(ws.Column(h + 1).Width, 60);
+
+            // ---------- Sheet 2: every punch (Clock In / Clock Out) of the exported days ----------
+            var ps = workbook.Worksheets.Add("Punch Details");
+            var pHeaders = new[]
+            {
+                "Ecode", "Employee Name", "Department", "Designation", "ST Code", "Location Name",
+                "Punch Date", "Punch Time", "Punch Type",
+                "Latitude", "Longitude", "Coordinates (Map)", "Punch Location (Address)", "Geofence",
+                "Employee Remarks", "Final Status"
+            };
+            for (int i = 0; i < pHeaders.Length; i++)
+            {
+                ps.Cell(1, i + 1).Value = pHeaders[i];
+                ps.Cell(1, i + 1).Style.Font.Bold = true;
+                ps.Cell(1, i + 1).Style.Fill.BackgroundColor = XLColor.LightGray;
+            }
+            var pRow = 2;
+            foreach (var r in rows)
+            {
+                foreach (var p in PunchesOf(r))
+                {
+                    var c = 1;
+                    ps.Cell(pRow, c++).Value = r.Ecode ?? "";
+                    ps.Cell(pRow, c++).Value = r.EmployeeName ?? "";
+                    ps.Cell(pRow, c++).Value = r.DepartmentName ?? "";
+                    ps.Cell(pRow, c++).Value = r.DesignationName ?? "";
+                    ps.Cell(pRow, c++).Value = r.STCode ?? "";
+                    ps.Cell(pRow, c++).Value = r.LocationName ?? "";
+                    ps.Cell(pRow, c++).Value = p.PunchTime.ToString("yyyy-MM-dd");
+                    ps.Cell(pRow, c++).Value = p.PunchTime.ToString("HH:mm:ss");
+                    ps.Cell(pRow, c++).Value = TypeText(p.PunchType);
+                    ps.Cell(pRow, c++).Value = p.Latitude.HasValue ? (double)p.Latitude.Value : "";
+                    ps.Cell(pRow, c++).Value = p.Longitude.HasValue ? (double)p.Longitude.Value : "";
+                    SetCoords(ps.Cell(pRow, c++), p);
+                    ps.Cell(pRow, c++).Value = p.Address ?? "";
+                    ps.Cell(pRow, c++).Value = GeoText(p);
+                    ps.Cell(pRow, c++).Value = p.EmployeeRemarks ?? "";
+                    ps.Cell(pRow, c++).Value = r.FinalStatus ?? "";
+                    pRow++;
+                }
+            }
+            ps.ColumnsUsed().AdjustToContents();
+            ps.Column(13).Width = Math.Min(ps.Column(13).Width, 70);
+            ps.Column(15).Width = Math.Min(ps.Column(15).Width, 60);
+            ps.SheetView.FreezeRows(1);
 
             using var stream = new MemoryStream();
             workbook.SaveAs(stream);

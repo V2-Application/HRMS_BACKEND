@@ -816,6 +816,9 @@ namespace HRMSAPI.Implementation
                 command.Parameters.Add(new SqlParameter("@MOBILE", SqlDbType.NVarChar, 20) { Value = request.Mobile });
 
                 command.Parameters.Add(new SqlParameter("@DepartmentId", SqlDbType.Int) { Value = (object?)request.DepartmentId ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId1", SqlDbType.Int) { Value = (object?)request.SubDepartmentId1 ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId2", SqlDbType.Int) { Value = (object?)request.SubDepartmentId2 ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId3", SqlDbType.Int) { Value = (object?)request.SubDepartmentId3 ?? DBNull.Value });
                 command.Parameters.Add(new SqlParameter("@DesignationId", SqlDbType.Int) { Value = (object?)request.DesignationId ?? DBNull.Value });
                 command.Parameters.Add(new SqlParameter("@LocationId", SqlDbType.Int) { Value = (object?)request.LocationId ?? DBNull.Value });
 
@@ -906,7 +909,7 @@ namespace HRMSAPI.Implementation
                 var (panExists, aadhaarExists, emailExist, mobileExists, aadhaarEcode) = await CheckDuplicatesAsync2(request, connection, transaction);
 
                 if (panExists) return new Response { Status = false, StatusCode = HttpStatusCode.Conflict, Message = $"PAN already exists: {request.PANNo}" };
-                if (aadhaarExists) return new Response { Status = false, StatusCode = HttpStatusCode.Conflict, Message = $"Aadhaar number already exists for Ecode {aadhaarEcode}: {request.AadharNo}" };
+                if (aadhaarExists) return new Response { Status = false, StatusCode = HttpStatusCode.Conflict, Message = $"Aadhaar number already belongs to ACTIVE employee {aadhaarEcode}: {request.AadharNo}" };
                 if (emailExist) return new Response { Status = false, StatusCode = HttpStatusCode.Conflict, Message = $"Email already exists: {request.Email}" };
                 // Mobile uniqueness check intentionally skipped — mobile is optional and not enforced as unique on add/bulk.
 
@@ -931,6 +934,9 @@ namespace HRMSAPI.Implementation
                 command.Parameters.Add(new SqlParameter("@MOBILE", SqlDbType.NVarChar, 20) { Value = request.Mobile });
 
                 command.Parameters.Add(new SqlParameter("@DepartmentId", SqlDbType.Int) { Value = (object?)request.DepartmentId ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId1", SqlDbType.Int) { Value = (object?)request.SubDepartmentId1 ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId2", SqlDbType.Int) { Value = (object?)request.SubDepartmentId2 ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId3", SqlDbType.Int) { Value = (object?)request.SubDepartmentId3 ?? DBNull.Value });
                 command.Parameters.Add(new SqlParameter("@DesignationId", SqlDbType.Int) { Value = (object?)request.DesignationId ?? DBNull.Value });
                 command.Parameters.Add(new SqlParameter("@LocationId", SqlDbType.Int) { Value = (object?)request.LocationId ?? DBNull.Value });
 
@@ -1033,13 +1039,24 @@ namespace HRMSAPI.Implementation
 
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
+            // Aadhaar blocks ONLY when an ACTIVE employee holds it — a person who has left may
+            // be re-uploaded (rejoining vendor worker). This method is reached only from
+            // InsertVendorEmployee2, which only the bulk importer calls, so the single-add path
+            // (CheckDuplicatesAsync) keeps its stricter any-match rule untouched.
+            //
+            // The reported ecode must come from an ACTIVE row too, otherwise the error would
+            // name a left employee while the real blocker is somebody else: 1,286 Aadhaars on
+            // prod are held by an active and an inactive row at the same time.
             command.CommandText = @"
              SELECT
              SUM(CASE WHEN [PAN NO] = @PAN THEN 1 ELSE 0 END),
-             SUM(CASE WHEN [AADHAR NO] = @AADHAR THEN 1 ELSE 0 END),
+             SUM(CASE WHEN [AADHAR NO] = @AADHAR
+                       AND ISNULL([IsActive], 0) = 1 AND ISNULL([IsDeleted], 0) = 0 THEN 1 ELSE 0 END),
              SUM(CASE WHEN LOWER(LTRIM(RTRIM([EMAIL ADDRESS]))) = LOWER(@Email) THEN 1 ELSE 0 END),
              SUM(CASE WHEN [MOBILE] = @Mobile THEN 1 ELSE 0 END),
-             (SELECT TOP 1 [Ecode] FROM tblEmployee WHERE [AADHAR NO] = @AADHAR) AS AadhaarEcode
+             (SELECT TOP 1 [Ecode] FROM tblEmployee
+              WHERE [AADHAR NO] = @AADHAR
+                AND ISNULL([IsActive], 0) = 1 AND ISNULL([IsDeleted], 0) = 0) AS AadhaarEcode
              FROM tblEmployee";
 
             command.Parameters.Add(new SqlParameter("@PAN", request.PANNo));
@@ -1125,6 +1142,9 @@ namespace HRMSAPI.Implementation
                 command.Parameters.Add(new SqlParameter("@MOBILE", SqlDbType.NVarChar, 20) { Value = (object?)request.Mobile ?? DBNull.Value });
 
                 command.Parameters.Add(new SqlParameter("@DepartmentId", SqlDbType.Int) { Value = (object?)request.DepartmentId ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId1", SqlDbType.Int) { Value = (object?)request.SubDepartmentId1 ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId2", SqlDbType.Int) { Value = (object?)request.SubDepartmentId2 ?? DBNull.Value });
+                command.Parameters.Add(new SqlParameter("@SubDepartmentId3", SqlDbType.Int) { Value = (object?)request.SubDepartmentId3 ?? DBNull.Value });
                 command.Parameters.Add(new SqlParameter("@DesignationId", SqlDbType.Int) { Value = (object?)request.DesignationId ?? DBNull.Value });
                 command.Parameters.Add(new SqlParameter("@LocationId", SqlDbType.Int) { Value = (object?)request.LocationId ?? DBNull.Value });
                 command.Parameters.Add(new SqlParameter("@DOJ", SqlDbType.DateTime) { Value = (object?)request.DOJ ?? DBNull.Value });
@@ -1258,6 +1278,9 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                                     DOJ = reader.IsDBNull(reader.GetOrdinal("DOJ")) ? (DateTime?)null : reader.GetDateTime(reader.GetOrdinal("DOJ")),
                                     IsActive = reader.IsDBNull(reader.GetOrdinal("IsActive")) ? false : reader.GetBoolean(reader.GetOrdinal("IsActive")),
                                     DepartmentName = reader.IsDBNull(reader.GetOrdinal("DepartmentName")) ? string.Empty : reader.GetString(reader.GetOrdinal("DepartmentName")),
+                                    SubDepartmentName1 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName1")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName1")),
+                                    SubDepartmentName2 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName2")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName2")),
+                                    SubDepartmentName3 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName3")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName3")),
                                     DesignationName = reader.IsDBNull(reader.GetOrdinal("DesignationName")) ? string.Empty : reader.GetString(reader.GetOrdinal("DesignationName")),
                                     //ContractorName = reader.IsDBNull(reader.GetOrdinal("ContractorName")) ? string.Empty : reader.GetString(reader.GetOrdinal("ContractorName")),
                                     ShiftName = reader.IsDBNull(reader.GetOrdinal("ShiftName")) ? string.Empty : reader.GetString(reader.GetOrdinal("ShiftName")),
@@ -1370,6 +1393,12 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                         ContractorCode = reader["ContractorCode"]?.ToString() ?? string.Empty,
                         DepartmentId = reader["DepartmentId"] != DBNull.Value ? (int?)reader["DepartmentId"] : null,
                         DepartmentName = reader["DepartmentName"]?.ToString() ?? string.Empty,
+                        SubDepartmentId1 = reader["SubDepartmentId1"] != DBNull.Value ? (int?)reader["SubDepartmentId1"] : null,
+                        SubDepartmentName1 = reader["SubDepartmentName1"]?.ToString(),
+                        SubDepartmentId2 = reader["SubDepartmentId2"] != DBNull.Value ? (int?)reader["SubDepartmentId2"] : null,
+                        SubDepartmentName2 = reader["SubDepartmentName2"]?.ToString(),
+                        SubDepartmentId3 = reader["SubDepartmentId3"] != DBNull.Value ? (int?)reader["SubDepartmentId3"] : null,
+                        SubDepartmentName3 = reader["SubDepartmentName3"]?.ToString(),
                         DesignationId = reader["DesignationId"] != DBNull.Value ? (int?)reader["DesignationId"] : null,
                         DesignationName = reader["DesignationName"]?.ToString() ?? string.Empty,
                         ContractorName = reader["ContractorName"]?.ToString() ?? string.Empty,
@@ -1455,6 +1484,9 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                                     DOJ = reader.IsDBNull(reader.GetOrdinal("DOJ")) ? (DateTime?)null : reader.GetDateTime(reader.GetOrdinal("DOJ")),
                                     IsActive = reader.IsDBNull(reader.GetOrdinal("IsActive")) ? false : reader.GetBoolean(reader.GetOrdinal("IsActive")),
                                     DepartmentName = reader.IsDBNull(reader.GetOrdinal("DepartmentName")) ? string.Empty : reader.GetString(reader.GetOrdinal("DepartmentName")),
+                                    SubDepartmentName1 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName1")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName1")),
+                                    SubDepartmentName2 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName2")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName2")),
+                                    SubDepartmentName3 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName3")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName3")),
                                     DesignationName = reader.IsDBNull(reader.GetOrdinal("DesignationName")) ? string.Empty : reader.GetString(reader.GetOrdinal("DesignationName")),
                                     //ContractorName = reader.IsDBNull(reader.GetOrdinal("ContractorName")) ? string.Empty : reader.GetString(reader.GetOrdinal("ContractorName")),
                                     ShiftName = reader.IsDBNull(reader.GetOrdinal("ShiftName")) ? string.Empty : reader.GetString(reader.GetOrdinal("ShiftName")),
@@ -1691,6 +1723,10 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
             // Read data from the Excel file into a list of VendorEmployeeRequestDTOBulk objects
             var employees = await ReadExcel(file, contractorCode);
 
+            // Rows whose Aadhaar matches an employee who has LEFT — permitted, and reported
+            // back on success so it is visible that a re-upload happened against an old record.
+            var allowedInactiveMatches = new List<object>();
+
             // Pre-scan: report ALL Aadhaar duplicates in one shot (with both the Excel-side
             // data and the existing-employee data) so the user can resolve them together.
             var aadhaarByRow = employees
@@ -1715,13 +1751,27 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                 var paramNames = distinctAadhaars.Select((_, i) => $"@a{i}").ToArray();
 
                 using var preCmd = preConn.CreateCommand();
-                preCmd.CommandText = $@"SELECT [AADHAR NO], [Ecode], [FirstName], [MiddleName], [LastName], [ContractorCode], [MOBILE]
+                // IsActive / IsDeleted decide whether a match actually blocks: a person who
+                // has LEFT may be re-uploaded (rejoining vendor worker), only a CURRENTLY
+                // employed one may not. Both columns are nullable bits, so ISNULL them --
+                // treating NULL IsActive as "active" would keep blocking rows that carry no
+                // flag at all. Same convention as the ecode-generation check in CandidateService.
+                preCmd.CommandText = $@"SELECT [AADHAR NO], [Ecode], [FirstName], [MiddleName], [LastName], [ContractorCode], [MOBILE],
+                                               CAST(CASE WHEN ISNULL([IsActive], 0) = 1 AND ISNULL([IsDeleted], 0) = 0
+                                                         THEN 1 ELSE 0 END AS int) AS IsCurrentlyEmployed
                                         FROM tblEmployee
                                         WHERE [AADHAR NO] IN ({string.Join(",", paramNames)})";
                 for (int i = 0; i < distinctAadhaars.Count; i++)
                     preCmd.Parameters.Add(new SqlParameter(paramNames[i], distinctAadhaars[i]));
 
-                var existing = new Dictionary<string, (string Ecode, string Name, string ContractorCode, string Mobile)>(StringComparer.Ordinal);
+                // One Aadhaar can sit on SEVERAL employee rows -- on prod 1,286 Aadhaars are
+                // held by an active AND an inactive row at the same time. The previous code
+                // kept whichever row the reader returned last, so "is the match inactive?"
+                // would have been decided arbitrarily and could have waved through someone
+                // who is actively employed. Keep the two groups apart and let ANY active
+                // holder win.
+                var activeHolders = new Dictionary<string, (string Ecode, string Name, string ContractorCode, string Mobile)>(StringComparer.Ordinal);
+                var inactiveHolders = new Dictionary<string, (string Ecode, string Name, string ContractorCode, string Mobile)>(StringComparer.Ordinal);
                 using (var rdr = await preCmd.ExecuteReaderAsync())
                 {
                     while (await rdr.ReadAsync())
@@ -1734,17 +1784,21 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                         var ln = rdr.IsDBNull(4) ? null : rdr.GetString(4).Trim();
                         var cc = rdr.IsDBNull(5) ? null : rdr.GetString(5).Trim();
                         var mb = rdr.IsDBNull(6) ? null : rdr.GetString(6).Trim();
+                        var isCurrentlyEmployed = rdr.GetInt32(7) == 1;
                         var fullName = string.Join(" ", new[] { fn, mn, ln }
                             .Where(s => !string.IsNullOrWhiteSpace(s))).Trim();
-                        existing[ad] = (ec, fullName, cc, mb);
+
+                        var target = isCurrentlyEmployed ? activeHolders : inactiveHolders;
+                        if (!target.ContainsKey(ad)) target[ad] = (ec, fullName, cc, mb);
                     }
                 }
 
+                // Blocked ONLY where an active employee holds the Aadhaar.
                 var duplicates = aadhaarByRow
-                    .Where(x => existing.ContainsKey(x.Aadhaar))
+                    .Where(x => activeHolders.ContainsKey(x.Aadhaar))
                     .Select(x =>
                     {
-                        var e = existing[x.Aadhaar];
+                        var e = activeHolders[x.Aadhaar];
                         return new
                         {
                             row = x.Row,
@@ -1755,10 +1809,30 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                             existingEcode = e.Ecode,
                             existingName = e.Name,
                             existingContractorCode = e.ContractorCode,
-                            existingMobile = e.Mobile
+                            existingMobile = e.Mobile,
+                            existingStatus = "Active"
                         };
                     })
                     .ToList();
+
+                // Allowed through despite a match, because every holder has left. Surfaced in
+                // the success response so the upload is not silently overwriting history.
+                allowedInactiveMatches = aadhaarByRow
+                    .Where(x => !activeHolders.ContainsKey(x.Aadhaar) && inactiveHolders.ContainsKey(x.Aadhaar))
+                    .Select(x =>
+                    {
+                        var e = inactiveHolders[x.Aadhaar];
+                        return new
+                        {
+                            row = x.Row,
+                            aadhaar = x.Aadhaar,
+                            excelName = x.ExcelName,
+                            existingEcode = e.Ecode,
+                            existingName = e.Name,
+                            existingStatus = "Inactive / Left"
+                        };
+                    })
+                    .ToList<object>();
 
                 if (duplicates.Count > 0)
                 {
@@ -1766,7 +1840,7 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                     {
                         Status = false,
                         StatusCode = HttpStatusCode.Conflict,
-                        Message = $"{duplicates.Count} Aadhaar number(s) already exist in the database.",
+                        Message = $"{duplicates.Count} Aadhaar number(s) already belong to an ACTIVE employee.",
                         Data = new { duplicates }
                     };
                 }
@@ -1801,6 +1875,18 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                     return new Response { Status = false, Message = ex.Message };
                 }
 
+            }
+
+            // Name the rows that went in against an Aadhaar an ex-employee still holds, so a
+            // re-upload against an old record is visible rather than silent.
+            if (allowedInactiveMatches.Count > 0)
+            {
+                return new Response
+                {
+                    Status = true,
+                    Message = $"Successfully Uploaded Employees. {allowedInactiveMatches.Count} row(s) matched an Aadhaar belonging to an inactive (left) employee and were allowed.",
+                    Data = new { allowedInactiveMatches }
+                };
             }
 
             return new Response { Status = true, Message = "Successfully Uploaded Employees." };
@@ -1913,17 +1999,23 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
             var table = result.Tables[0];
 
             var expectedHeaders = new[] { "Ecode", "FirstName", "MiddleName", "LastName", "Gender", "FatherName", "SpouseName", "DOB", "Mobile", "Email", "Address", "Pincode", "WorkLocation", "Department", "Designation", "DateOfJoining", "ContractStartDate", "ContractEndDate", "Shift", "Aadhar Number", "PAN", "BasicSalary", "CCA", "DA", "ExtraAllowance", "SpecialAllowance", "HRA", "GROSS_SALARY", "monthlyGrossCTC", "annuallyNetCTC", "ContractorRatePerDay" };
+            // Older sample sheets don't have the trailing Sub-Department columns — accept both for backward compatibility.
+            var subDeptHeaders = new[] { "SubDepartment1", "SubDepartment2", "SubDepartment3" };
+            var expectedHeadersWithSubDept = expectedHeaders.Concat(subDeptHeaders).ToArray();
 
-            if (table.Columns.Count != expectedHeaders.Length)
+            bool hasSubDeptColumns = table.Columns.Count == expectedHeadersWithSubDept.Length;
+            var activeExpectedHeaders = hasSubDeptColumns ? expectedHeadersWithSubDept : expectedHeaders;
+
+            if (table.Columns.Count != activeExpectedHeaders.Length)
             {
                 throw new Exception("Headers Mismatch.");
             }
             // Validate headers
-            for (int i = 0; i < expectedHeaders.Length; i++)
+            for (int i = 0; i < activeExpectedHeaders.Length; i++)
             {
                 var cellValue = table.Columns[i].ColumnName.Trim();
-                if (!string.Equals(cellValue, expectedHeaders[i], System.StringComparison.OrdinalIgnoreCase))
-                    throw new Exception($"Header mismatch at column {i + 1}: Expected '{expectedHeaders[i]}', found '{cellValue}'");
+                if (!string.Equals(cellValue, activeExpectedHeaders[i], System.StringComparison.OrdinalIgnoreCase))
+                    throw new Exception($"Header mismatch at column {i + 1}: Expected '{activeExpectedHeaders[i]}', found '{cellValue}'");
             }
 
             if (table.Rows.Count == 0)
@@ -1984,6 +2076,40 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                     "ShiftName",
                     shiftNames);
 
+                // All active sub-departments, loaded once; resolved per-row against DepartmentId + parent chain.
+                var subDeptRows = new List<(int SubDepartmentId, string SubDepartmentName, int? DepartmentId, int? ParentSubDepartmentId, int DepthLevel)>();
+                if (hasSubDeptColumns)
+                {
+                    using var subDeptCmd = connection.CreateCommand();
+                    subDeptCmd.CommandText = "SELECT SubDepartmentId, SubDepartmentName, DepartmentId, ParentSubDepartmentId, DepthLevel FROM tblSubDepartment WHERE isActive = 1 AND isDeleted = 0";
+                    using var subDeptReader = await subDeptCmd.ExecuteReaderAsync();
+                    while (await subDeptReader.ReadAsync())
+                    {
+                        subDeptRows.Add((
+                            subDeptReader.GetInt32(0),
+                            subDeptReader.GetString(1),
+                            subDeptReader.IsDBNull(2) ? (int?)null : subDeptReader.GetInt32(2),
+                            subDeptReader.IsDBNull(3) ? (int?)null : subDeptReader.GetInt32(3),
+                            Convert.ToInt32(subDeptReader.GetValue(4))
+                        ));
+                    }
+                }
+
+                int? ResolveSubDepartment(string name, int? departmentId, int? parentSubDepartmentId, int depthLevel, int rowNumber, string columnLabel)
+                {
+                    if (string.IsNullOrWhiteSpace(name)) return null;
+
+                    var match = subDeptRows.FirstOrDefault(s =>
+                        s.DepthLevel == depthLevel &&
+                        s.DepartmentId == departmentId &&
+                        s.ParentSubDepartmentId == parentSubDepartmentId &&
+                        string.Equals(s.SubDepartmentName, name, StringComparison.OrdinalIgnoreCase));
+
+                    if (match.SubDepartmentId == 0)
+                        throw new Exception($"Unknown {columnLabel} '{name}' in Row {rowNumber} for the selected Department.");
+
+                    return match.SubDepartmentId;
+                }
 
                 foreach (DataRow row in table.Rows)
                 {
@@ -2069,7 +2195,20 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                     //if (shiftName != null && !shiftMap.ContainsKey(shiftName))
                     //    throw new Exception($"Unknown Shift '{shiftName}'");
 
+                    int? resolvedDeptId = deptName != null ? deptMap[deptName] : null;
+                    int rowNum = table.Rows.IndexOf(row) + 2; // +1 for header, +1 for 1-based row
 
+                    int? subDeptId1 = null, subDeptId2 = null, subDeptId3 = null;
+                    if (hasSubDeptColumns)
+                    {
+                        var subDept1Name = Clean(row["SubDepartment1"]);
+                        var subDept2Name = Clean(row["SubDepartment2"]);
+                        var subDept3Name = Clean(row["SubDepartment3"]);
+
+                        subDeptId1 = ResolveSubDepartment(subDept1Name, resolvedDeptId, null, 1, rowNum, "SubDepartment1");
+                        subDeptId2 = ResolveSubDepartment(subDept2Name, resolvedDeptId, subDeptId1, 2, rowNum, "SubDepartment2");
+                        subDeptId3 = ResolveSubDepartment(subDept3Name, resolvedDeptId, subDeptId2, 3, rowNum, "SubDepartment3");
+                    }
 
                     var emp = new VendorEmployeeRequestDTO
                     {
@@ -2084,7 +2223,10 @@ CheckDuplicatesForUpdateAsync(UpdateVendorEmployeeRequestDTO request, string eco
                         Gender = row["Gender"]?.ToString().Trim(),
                         PANNo = row["PAN"]?.ToString().Trim(),
                         AadharNo = row["Aadhar Number"]?.ToString().Trim(),
-                        DepartmentId = deptName != null ? deptMap[deptName] : null,
+                        DepartmentId = resolvedDeptId,
+                        SubDepartmentId1 = subDeptId1,
+                        SubDepartmentId2 = subDeptId2,
+                        SubDepartmentId3 = subDeptId3,
                         DesignationId = desgName != null ? desgMap[desgName] : null,
                         LocationId = locName != null ? locMap[locName] : null,
                         ShiftId = 1,

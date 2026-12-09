@@ -28,6 +28,12 @@ public class EmployeeSalarySlip
     public decimal? SpecialAllowance { get; set; }
     public decimal? SpecialAllowanceBud { get; set; }
     public decimal? ExtraAllowance { get; set; }
+
+    // Salary Slips V2 earnings (filled only by SalarySlipV2Controller; null on the old endpoint).
+    public decimal? Arrear { get; set; }
+    public decimal? Overtime { get; set; }
+    public decimal? FoodingAllowance { get; set; }
+    public decimal? MobileBillAllowance { get; set; }
     public decimal? GrossEarningsCTCRef { get; set; }
     public decimal? GrossEarningsAmount { get; set; }
     public decimal? GrossNetPay { get; set; }

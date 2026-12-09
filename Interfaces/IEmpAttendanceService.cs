@@ -4,6 +4,7 @@ using HRMSAPI.Models;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
+using System.Threading;
 using static HRMSAPI.Enum.Enums;
 using static HRMSAPI.Implementation.EmpAttendanceService;
 
@@ -40,7 +41,7 @@ namespace HRMSAPI.Interfaces
 
         Task<List<AttendanceRegularizationRequestDto>> GetRegularizationRequestsSelfAsync(long EmployeeId);
         Task<AttendanceRecordGeo> GeoLocationAttendance(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address);
-        Task<AttendanceRecordGeo> GeoLocationAttendanceWithProc(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address, IFormFile? proofFile = null);
+        Task<AttendanceRecordGeo> GeoLocationAttendanceWithProc(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address, IFormFile? proofFile = null, string? employeeRemarks = null);
 
         Task<(List<EmployeeAttendanceDetailDto> Employees, int TotalCount, int CurrentPageNumber, int ActiveCount, int InactiveCount, int AbscondCount, int LocCount)> GetEmployeeAttendanceDetailsAsync(
             int pageNumber = 1,
@@ -101,7 +102,10 @@ namespace HRMSAPI.Interfaces
         // Employee Attendance Snapshot Method
         Task<List<EmpAttendanceSnapshotDto>> GetEmpAttendanceSnapshotAsync(string? ecode = null, string? month = null, int? batchNo = null);
         //by nikhil sharma for excel only
-        Task<List<PunchFetchDto>> FetchPunchesRangeExcel(DateTime fromDate, DateTime toDate, string? ecode);
+        Task<List<PunchFetchDto>> FetchPunchesRangeExcel(DateTime fromDate, DateTime toDate, string? ecode, CancellationToken cancellationToken = default);
+
+        // Streaming export (constant memory) — writes the .xlsx directly to filePath.
+        Task StreamPunchesRangeExcelAsync(DateTime fromDate, DateTime toDate, string? ecode, string filePath, CancellationToken cancellationToken = default);
 
         // Merge Monthly Punches Range
         Task<int> MergeMonthlyPunchesRangeAsync(DateTime fromDate, DateTime toDate, string ecode);

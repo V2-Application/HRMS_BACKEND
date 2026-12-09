@@ -488,9 +488,25 @@ namespace HRMSAPI.Implementation
             }
         }
 
-        public async Task<ExecuteAndReponse> UpsertRbacNodes(List<RolePermissionPost> postrequest)
+        public async Task<ExecuteAndReponse> UpsertRbacNodes(List<RolePermissionPost> postrequest,
+                                                             long? actorEmployeeId = null,
+                                                             string? ipAddress = null,
+                                                             string? userAgent = null)
         {
             using var transaction = await _context.Database.BeginTransactionAsync();
+
+            // Who is making this change. Recorded on the nodes themselves
+            // (CreatedBy/UpdatedBy used to be the literal "System") and handed to
+            // trg_RBACNode_History, which writes one tblRBACChangeHistory row per
+            // permission that actually moved.
+            var actorEcode = await ResolveEcodeAsync(actorEmployeeId);
+            var actor = actorEcode ?? actorEmployeeId?.ToString() ?? "System";
+
+            // The trigger cannot see the HTTP request, so pass id/ecode/IP through
+            // SESSION_CONTEXT on THIS connection. BeginTransactionAsync has opened
+            // it and pinned it for the whole save, so every SaveChanges below runs
+            // on the same session and the trigger reads these values back.
+            await SetRbacAuditContextAsync(actorEmployeeId, actorEcode, ipAddress, userAgent);
             try
             {
                 // Collect all existing IDs to fetch in bulk
@@ -577,7 +593,7 @@ namespace HRMSAPI.Implementation
                                 RefId = module.ModuleRefId.Value,
                                 ParentNodeId = 0,
                                 IsChecked = module.ModuleStatus,
-                                CreatedBy = "System",
+                                CreatedBy = actor,
                                 CreatedOn = now
                             };
                             entitiesToAdd.Add(moduleEntry);
@@ -591,7 +607,7 @@ namespace HRMSAPI.Implementation
 
                             moduleEntry.IsChecked = module.ModuleStatus;
                             moduleEntry.UpdatedOn = now;
-                            moduleEntry.UpdatedBy = "System";
+                            moduleEntry.UpdatedBy = actor;
                             entitiesToUpdate.Add(moduleEntry);
                         }
 
@@ -613,7 +629,7 @@ namespace HRMSAPI.Implementation
                                         RefId = subModule.SubModuleRefId.Value,
                                         ParentNodeId = 0,
                                         IsChecked = subModule.SubModuleStatus,
-                                        CreatedBy = "System",
+                                        CreatedBy = actor,
                                         CreatedOn = now
                                     };
                                     entitiesToAdd.Add(subModuleEntry);
@@ -628,7 +644,7 @@ namespace HRMSAPI.Implementation
 
                                     subModuleEntry.IsChecked = subModule.SubModuleStatus;
                                     subModuleEntry.UpdatedOn = now;
-                                    subModuleEntry.UpdatedBy = "System";
+                                    subModuleEntry.UpdatedBy = actor;
                                     entitiesToUpdate.Add(subModuleEntry);
                                 }
 
@@ -650,7 +666,7 @@ namespace HRMSAPI.Implementation
                                                 RefId = action.ActionRefId.Value,
                                                 ParentNodeId = 0,
                                                 IsChecked = action.ActionStatus,
-                                                CreatedBy = "System",
+                                                CreatedBy = actor,
                                                 CreatedOn = now
                                             };
                                             entitiesToAdd.Add(actionEntry);
@@ -665,7 +681,7 @@ namespace HRMSAPI.Implementation
 
                                             actionEntry.IsChecked = action.ActionStatus;
                                             actionEntry.UpdatedOn = now;
-                                            actionEntry.UpdatedBy = "System";
+                                            actionEntry.UpdatedBy = actor;
                                             entitiesToUpdate.Add(actionEntry);
                                         }
 
@@ -685,7 +701,7 @@ namespace HRMSAPI.Implementation
                                                         RefId = furtherPart.ActionFurtherPartRefId.Value,
                                                         ParentNodeId = 0,
                                                         IsChecked = furtherPart.FurtherPartStatus,
-                                                        CreatedBy = "System",
+                                                        CreatedBy = actor,
                                                         CreatedOn = now
                                                     };
                                                     entitiesToAdd.Add(furtherPartEntry);
@@ -700,7 +716,7 @@ namespace HRMSAPI.Implementation
 
                                                     furtherPartEntry.IsChecked = furtherPart.FurtherPartStatus;
                                                     furtherPartEntry.UpdatedOn = now;
-                                                    furtherPartEntry.UpdatedBy = "System";
+                                                    furtherPartEntry.UpdatedBy = actor;
                                                     entitiesToUpdate.Add(furtherPartEntry);
                                                 }
                                             }
@@ -760,6 +776,138 @@ namespace HRMSAPI.Implementation
                     Message = ex.Message,
                     Code = HttpStatusCode.BadRequest
                 };
+            }
+            finally
+            {
+                // Pooled connections are reused by other requests; never let one
+                // user's identity leak into someone else's write.
+                await SetRbacAuditContextAsync(null, null, null, null, clear: true);
+            }
+        }
+
+        /// <summary>
+        /// Reads tblRBACChangeHistory, newest first. Every filter is optional.
+        /// Returns an empty list (not an error) where the history table has not
+        /// been created yet, so the endpoint is safe to deploy ahead of the DDL.
+        /// </summary>
+        public async Task<FetchAndResponse> GetRbacChangeHistoryAsync(int? roleId, DateTime? fromDate,
+                                                                      DateTime? toDate, string? changedBy,
+                                                                      int top = 500)
+        {
+            try
+            {
+                top = Math.Clamp(top, 1, 5000);
+                var rows = new List<Dictionary<string, object?>>();
+
+                var conn = _context.Database.GetDbConnection();
+                var openedHere = conn.State != System.Data.ConnectionState.Open;
+                if (openedHere) await conn.OpenAsync();
+                try
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = @"
+IF OBJECT_ID('dbo.tblRBACChangeHistory') IS NOT NULL
+    EXEC sp_executesql N'
+        SELECT TOP (@top)
+               RBACChangeId, ChangedOn, RoleId, RoleName, NodeType, NodeName, NodeId, RefId,
+               ChangeType, OldIsChecked, NewIsChecked,
+               ChangedByEmployeeId, ChangedByEcode, ChangedBySql, IpAddress, UserAgent, [Source]
+        FROM dbo.tblRBACChangeHistory WITH (NOLOCK)
+        WHERE (@roleId    IS NULL OR RoleId = @roleId)
+          AND (@fromDate  IS NULL OR ChangedOn >= @fromDate)
+          AND (@toDate    IS NULL OR ChangedOn <  DATEADD(DAY, 1, @toDate))
+          AND (@changedBy IS NULL OR ChangedByEcode = @changedBy)
+        ORDER BY RBACChangeId DESC;',
+        N'@top int, @roleId int, @fromDate date, @toDate date, @changedBy nvarchar(100)',
+        @top, @roleId, @fromDate, @toDate, @changedBy;";
+
+                    void Add(string name, object? value)
+                    {
+                        var p = cmd.CreateParameter();
+                        p.ParameterName = name;
+                        p.Value = value ?? DBNull.Value;
+                        cmd.Parameters.Add(p);
+                    }
+                    Add("@top", top);
+                    Add("@roleId", roleId);
+                    Add("@fromDate", fromDate?.Date);
+                    Add("@toDate", toDate?.Date);
+                    Add("@changedBy", string.IsNullOrWhiteSpace(changedBy) ? null : changedBy.Trim());
+
+                    await using var r = await cmd.ExecuteReaderAsync();
+                    while (await r.ReadAsync())
+                    {
+                        var row = new Dictionary<string, object?>();
+                        for (var i = 0; i < r.FieldCount; i++)
+                            row[r.GetName(i)] = r.IsDBNull(i) ? null : r.GetValue(i);
+                        rows.Add(row);
+                    }
+                }
+                finally
+                {
+                    if (openedHere) await conn.CloseAsync();
+                }
+
+                return new FetchAndResponse
+                {
+                    Status = true,
+                    Message = "RBAC change history fetched.",
+                    Data = rows,
+                    TotalCount = rows.Count,
+                    Code = HttpStatusCode.OK
+                };
+            }
+            catch (Exception ex)
+            {
+                return new FetchAndResponse
+                {
+                    Status = false,
+                    Message = ex.Message,
+                    Code = HttpStatusCode.BadRequest
+                };
+            }
+        }
+
+        // ---- RBAC change-history plumbing (see Create_tblRBACChangeHistory_20261005.sql) ----
+
+        private async Task<string?> ResolveEcodeAsync(long? employeeId)
+        {
+            if (employeeId is null or <= 0) return null;
+            try
+            {
+                return await _context.tblEmployees
+                    .AsNoTracking()
+                    .Where(e => e.EmployeeId == employeeId.Value)
+                    .Select(e => e.Ecode)
+                    .FirstOrDefaultAsync();
+            }
+            catch
+            {
+                return null; // audit enrichment must never block a permission save
+            }
+        }
+
+        private async Task SetRbacAuditContextAsync(long? employeeId, string? ecode, string? ip, string? userAgent,
+                                                    bool clear = false)
+        {
+            try
+            {
+                await _context.Database.ExecuteSqlRawAsync(
+                    "EXEC sp_set_session_context @key = N'rbac_src',   @value = {4};" +
+                    "EXEC sp_set_session_context @key = N'rbac_empid', @value = {0};" +
+                    "EXEC sp_set_session_context @key = N'rbac_user',  @value = {1};" +
+                    "EXEC sp_set_session_context @key = N'rbac_ip',    @value = {2};" +
+                    "EXEC sp_set_session_context @key = N'rbac_ua',    @value = {3};",
+                    (object?)employeeId?.ToString() ?? DBNull.Value,
+                    (object?)ecode ?? DBNull.Value,
+                    (object?)ip ?? DBNull.Value,
+                    (object?)(userAgent is { Length: > 500 } ? userAgent[..500] : userAgent) ?? DBNull.Value,
+                    clear ? DBNull.Value : "APP");
+            }
+            catch
+            {
+                // If this fails the trigger still records the change, just as
+                // DB-DIRECT without id/IP. Losing the save over it would be worse.
             }
         }
 

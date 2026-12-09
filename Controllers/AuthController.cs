@@ -89,6 +89,76 @@ namespace HRMSAPI.Controllers
         }
 
 
+        // Optional "flag" (29-Oct-2026), in the body or as ?flag= on the URL:
+        //   true or not sent -> login works as normal
+        //   false            -> refused with "Contact to administrator" (logged with username + IP)
+        [AllowAnonymous]
+        [HttpPost("EcodeLogin")]
+        public async Task<IActionResult> EcodeLogin([FromBody] EcodeLoginDto loginDto, [FromQuery] bool? flag = null)
+        {
+            var effectiveFlag = loginDto?.Flag ?? flag ?? true;
+            if (!effectiveFlag)
+            {
+                _logger.LogWarning("Refused api/Auth/EcodeLogin (flag = false). Username: {Username}, IP: {Ip}, UserAgent: {Ua}",
+                    loginDto?.Username, HttpContext.Connection.RemoteIpAddress?.ToString(), HttpContext.Request.Headers["User-Agent"].ToString());
+                return StatusCode(StatusCodes.Status403Forbidden, new { Status = false, Message = "Contact to administrator" });
+            }
+
+            _logger.LogInformation("Ecode login attempt for username: {Username}", loginDto?.Username);
+            try
+            {
+                var ipAddress = HttpContext.Connection.RemoteIpAddress?.ToString();
+                var userAgent = HttpContext.Request.Headers["User-Agent"].ToString();
+                var user = await _authService.EcodeLogin(loginDto, ipAddress, userAgent);
+
+                return StatusCode((int)user.StatusCode, new
+                {
+                    Status = user.Status,
+                    Message = user.Message,
+                    Data = user.Data
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error during ecode login for username: {Username}", loginDto?.Username);
+                return BadRequest(new
+                {
+                    Status = false,
+                    Message = ex.Message
+                });
+            }
+        }
+
+        // New: login for store-code accounts only (Ecode equals the store's STCode). Rejects normal employees.
+        [AllowAnonymous]
+        [HttpPost("StoreLogin")]
+        public async Task<IActionResult> StoreLogin([FromBody] LoginDto loginDto)
+        {
+            _logger.LogInformation("Store login attempt for username: {Username}", loginDto?.Username);
+            try
+            {
+                var ipAddress = HttpContext.Connection.RemoteIpAddress?.ToString();
+                var userAgent = HttpContext.Request.Headers["User-Agent"].ToString();
+                var user = await _authService.StoreLogin(loginDto, ipAddress, userAgent);
+
+                return StatusCode((int)user.StatusCode, new
+                {
+                    Status = user.Status,
+                    Message = user.Message,
+                    Data = user.Data
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error during store login for username: {Username}", loginDto?.Username);
+                return BadRequest(new
+                {
+                    Status = false,
+                    Message = ex.Message
+                });
+            }
+        }
+
         [HttpPost("refresh")]
         public async Task<IActionResult> Refresh([FromBody] string refreshToken)
         {
@@ -289,11 +359,21 @@ namespace HRMSAPI.Controllers
         //    });
         //}
 
-        [HttpGet("refresh-permissions")]
+        [HttpGet("refresh-permissions"), Authorize]   // 19-Oct-2026: was anonymous
         public async Task<ActionResult<FetchAndResponse>> RefreshPermissions([FromQuery]int userId)
         {
             try
             {
+                // Only your own permission tree, unless you are an admin role.
+                var (callerId, callerRole) = EmployeeDataAccess.Caller(User);
+                if (userId != callerId && !EmployeeDataAccess.IsAdmin(callerRole))
+                    return StatusCode((int)HttpStatusCode.Forbidden, new FetchAndResponse
+                    {
+                        Status = false,
+                        Message = "You can only refresh your own permissions.",
+                        Code = HttpStatusCode.Forbidden
+                    });
+
                 // Get current user from JWT token
                 //var userId = GetCurrentUserId();
                 if (userId == null)

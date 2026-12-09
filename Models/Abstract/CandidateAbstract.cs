@@ -1,4 +1,4 @@
-﻿using HRMSAPI.Data;
+using HRMSAPI.Data;
 using System;
 using System.ComponentModel.DataAnnotations;
 
@@ -9,6 +9,17 @@ namespace HRMSAPI.Models.Abstract
         public string? Source { get; set; }
         public string? ReferenceEmployee { get; set; }
         public int? ShiftID { get; set; }
+
+        /// <summary>
+        /// Optional HR job role (dbo.tblRoleMaster) for the candidate / employee.
+        /// Parked on the candidate row and copied onto
+        /// tblEmployee.RoleMasterId when the candidate is converted.
+        /// Null = not chosen.
+        ///
+        /// RECORD-ONLY: it does not grant access. The actual portal/RBAC
+        /// assignment in tblEmployeeRole is not editable from these forms.
+        /// </summary>
+        public int? RoleMasterId { get; set; }
         public string? differentlyAbledRemarks { get; set; }
         public bool? differentlyAbled { get; set; }
         public string? differentlyAbledReason { get; set; }

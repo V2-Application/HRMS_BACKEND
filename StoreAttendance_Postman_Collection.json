@@ -1,0 +1,175 @@
+{
+  "info": {
+    "name": "HRMS - Store Attendance API",
+    "description": "Store-wise attendance feed. One endpoint, GET or POST. No authentication.\n\nSet the collection variable `baseUrl` to switch between prod and local:\n  prod  = https://v2parivar.v2retail.com:9987\n  local = http://localhost:5246\n\nRequired on every call: stCode, month, year. Everything else optional.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "https://v2parivar.v2retail.com:9987", "type": "string" },
+    { "key": "stCode", "value": "DW01", "type": "string" },
+    { "key": "month", "value": "9", "type": "string" },
+    { "key": "year", "value": "2026", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "GET - store + month (minimum)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance?stCode={{stCode}}&month={{month}}&year={{year}}&pageSize=100",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"],
+          "query": [
+            { "key": "stCode", "value": "{{stCode}}" },
+            { "key": "month", "value": "{{month}}" },
+            { "key": "year", "value": "{{year}}" },
+            { "key": "pageSize", "value": "100" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "GET - multiple stores",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance?stCode=DW01,RH01,DW02&month={{month}}&year={{year}}&pageSize=100",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"],
+          "query": [
+            { "key": "stCode", "value": "DW01,RH01,DW02" },
+            { "key": "month", "value": "{{month}}" },
+            { "key": "year", "value": "{{year}}" },
+            { "key": "pageSize", "value": "100" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "GET - specific employees (eCode, optional)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance?stCode={{stCode}}&month={{month}}&year={{year}}&eCode=V61363,V61022",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"],
+          "query": [
+            { "key": "stCode", "value": "{{stCode}}" },
+            { "key": "month", "value": "{{month}}" },
+            { "key": "year", "value": "{{year}}" },
+            { "key": "eCode", "value": "V61363,V61022" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "GET - specific dates (optional)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance?stCode={{stCode}}&month={{month}}&year={{year}}&date=2026-09-01,2026-09-02",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"],
+          "query": [
+            { "key": "stCode", "value": "{{stCode}}" },
+            { "key": "month", "value": "{{month}}" },
+            { "key": "year", "value": "{{year}}" },
+            { "key": "date", "value": "2026-09-01,2026-09-02" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "GET - include leavers",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance?stCode={{stCode}}&month={{month}}&year={{year}}&activeEmployeesOnly=false",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"],
+          "query": [
+            { "key": "stCode", "value": "{{stCode}}" },
+            { "key": "month", "value": "{{month}}" },
+            { "key": "year", "value": "{{year}}" },
+            { "key": "activeEmployeesOnly", "value": "false" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "GET - paging (page 2, no count)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance?stCode={{stCode}}&month={{month}}&year={{year}}&pageNumber=2&pageSize=1000&includeTotal=false",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"],
+          "query": [
+            { "key": "stCode", "value": "{{stCode}}" },
+            { "key": "month", "value": "{{month}}" },
+            { "key": "year", "value": "{{year}}" },
+            { "key": "pageNumber", "value": "2" },
+            { "key": "pageSize", "value": "1000" },
+            { "key": "includeTotal", "value": "false" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "POST - full filter set",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"stCodes\": [\"DW01\", \"RH01\"],\n  \"month\": 9,\n  \"year\": 2026,\n  \"eCodes\": [],\n  \"dates\": [],\n  \"departments\": [],\n  \"designations\": [],\n  \"statuses\": [],\n  \"shiftNames\": [],\n  \"zoneIds\": [],\n  \"regionIds\": [],\n  \"clusterIds\": [],\n  \"stateIds\": [],\n  \"isOnLeave\": null,\n  \"isRegularize\": null,\n  \"isHoliday\": null,\n  \"activeEmployeesOnly\": true,\n  \"pageNumber\": 1,\n  \"pageSize\": 500,\n  \"includeTotal\": true\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"]
+        }
+      }
+    },
+    {
+      "name": "POST - store + month + eCodes + dates",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"stCodes\": [\"DW01\"],\n  \"month\": 9,\n  \"year\": 2026,\n  \"eCodes\": [\"V61363\", \"V61022\"],\n  \"dates\": [\"2026-09-15\"],\n  \"activeEmployeesOnly\": true,\n  \"pageNumber\": 1,\n  \"pageSize\": 500\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"]
+        }
+      }
+    },
+    {
+      "name": "Validation - missing month (expect 400)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/StoreAttendance/GetAttendance?stCode={{stCode}}&year={{year}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "StoreAttendance", "GetAttendance"],
+          "query": [
+            { "key": "stCode", "value": "{{stCode}}" },
+            { "key": "year", "value": "{{year}}" }
+          ]
+        }
+      }
+    }
+  ]
+}

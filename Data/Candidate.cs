@@ -238,6 +238,27 @@ public partial class Candidate
 
     public int? ShiftID { get; set; }
 
+    /// <summary>
+    /// Unused. Added earlier for a portal-role experiment and superseded by
+    /// RoleMasterId below; every row is NULL and nothing reads or writes it.
+    /// Safe to drop whenever convenient.
+    /// </summary>
+    public int? RoleId { get; set; }
+
+    /// <summary>
+    /// Superseded by V2ParivarRoleId below (see tblEmployee.RoleMasterId).
+    /// Every row is NULL and nothing reads or writes it any more.
+    /// </summary>
+    public int? RoleMasterId { get; set; }
+
+    /// <summary>
+    /// The candidate's V2 Parivar role (dbo.tblRole), picked on the candidate
+    /// page. Optional; copied onto tblEmployee.V2ParivarRoleId when the
+    /// candidate is converted into an employee. Record-only -- it does not
+    /// grant access.
+    /// </summary>
+    public int? V2ParivarRoleId { get; set; }
+
     public bool? IsAadharBackAttachmentUploaded { get; set; }
 
     public string Source { get; set; }

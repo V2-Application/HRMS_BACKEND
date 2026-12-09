@@ -1,4 +1,4 @@
-﻿using ASN.Controllers;
+using ASN.Controllers;
 using BCrypt.Net;
 using ClosedXML.Excel;
 using DocumentFormat.OpenXml.Bibliography;
@@ -1167,6 +1167,21 @@ namespace HRMSAPI.Implementation
         //           return new Response { Status = false, Message = ex.Message, StatusCode = HttpStatusCode.BadRequest };
         //       }
         //   }
+        /// <summary>
+        /// Reason text for a status-history row (rejection OR revert-to-Pending).
+        /// Cluster / HR / LP / SuperAdmin all carry the reviewer's typed remark in their
+        /// *ReviewedBy field (e.g. "wrong store - by MAYANK(ClusterManager)"), so take the
+        /// first one that arrived. Capped at CandidateStatus_History.Remarks (nvarchar 500).
+        /// </summary>
+        private static string? BuildActionRemark(CandidateApprovalDto obj)
+        {
+            var remark = new[] { obj.ClusterManagerReviewedBy, obj.AuditReviewedBy, obj.HRReviewedBy, obj.SuperAdminRemarks }
+                .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s))?.Trim();
+
+            if (string.IsNullOrWhiteSpace(remark)) return null;
+            return remark.Length > 500 ? remark.Substring(0, 500) : remark;
+        }
+
         public async Task<Response> CandidateInitiate(CandidateApprovalDto obj, JwtLoginDetailDto loginDetail)
         {
             await using var trans = await _context.Database.BeginTransactionAsync();
@@ -1204,15 +1219,127 @@ namespace HRMSAPI.Implementation
                         Message = $"No Candidate Approval Found for Id: {obj.CandidateId}"
                     };
 
+                // A "revert to Pending" is a reviewer undoing their own rejection by submitting
+                // status 4 (Pending). It approves nothing and cannot issue an ecode, so none of
+                // the pre-ecode gates below (active dept/designation, BGT seat budget, mandatory
+                // Sub-Department 1) may block it. Without this, a candidate rejected *because*
+                // the store's budget was full is trapped as Rejected forever: the same BGT gate
+                // that caused the rejection also refuses to let anyone undo it.
+                const int pendingApprovalStatusId = 4;
+                bool isRevertToPending = loginDetail.role switch
+                {
+                    "ClusterManager" => obj.ClusterManagerApprovalStatus == pendingApprovalStatusId,
+                    "Audit" => obj.AuditApprovalStatus == pendingApprovalStatusId,
+                    "HR" => obj.HRApprovalStatus == pendingApprovalStatusId,
+                    // SuperAdmin submits all three at once; treat it as a revert only when
+                    // nothing is being approved and at least one stage is going back to Pending.
+                    "SuperAdmin" => obj.ClusterManagerApprovalStatus != 1
+                                    && obj.AuditApprovalStatus != 1
+                                    && obj.HRApprovalStatus != 1
+                                    && (obj.ClusterManagerApprovalStatus == pendingApprovalStatusId
+                                        || obj.AuditApprovalStatus == pendingApprovalStatusId
+                                        || obj.HRApprovalStatus == pendingApprovalStatusId),
+                    // Store HR sits outside the Cluster/LP/HR hierarchy and has no stage of
+                    // its own, so the ONLY action it can take here is pulling a rejected
+                    // candidate back to Pending -- never an approval. The StoreHR branch
+                    // below refuses anything that is not Pending outright.
+                    "StoreHR" => obj.ClusterManagerApprovalStatus != 1
+                                 && obj.AuditApprovalStatus != 1
+                                 && obj.HRApprovalStatus != 1,
+                    _ => false
+                };
+
                 // Active-only enforcement: don't progress approval or generate an ecode for a
                 // candidate whose department or designation is inactive.
                 int.TryParse(candidate.DEPARTMENT, out var apprDeptId);
                 int.TryParse(candidate.DESIGNATION, out var apprDesigId);
-                var (apprDeptDesigOk, apprDeptDesigErr) = await ValidateDeptDesigActiveAsync(
-                    apprDeptId > 0 ? apprDeptId : (int?)null,
-                    apprDesigId > 0 ? apprDesigId : (int?)null);
-                if (!apprDeptDesigOk)
-                    return new Response { Status = false, StatusCode = HttpStatusCode.BadRequest, Message = apprDeptDesigErr };
+                if (!isRevertToPending)
+                {
+                    var (apprDeptDesigOk, apprDeptDesigErr) = await ValidateDeptDesigActiveAsync(
+                        apprDeptId > 0 ? apprDeptId : (int?)null,
+                        apprDesigId > 0 ? apprDesigId : (int?)null);
+                    if (!apprDeptDesigOk)
+                        return new Response { Status = false, StatusCode = HttpStatusCode.BadRequest, Message = apprDeptDesigErr };
+                }
+
+                // Budget freeze: re-check seat availability at approval time too (the seat
+                // situation may have changed since the candidate was first submitted).
+                // Excludes this candidate's own record so it doesn't count against itself.
+                //
+                // Gate on ACTUAL EMPLOYEES only, not on other pending/in-pipeline candidates
+                // for the same seat combo. Until a candidate is actually converted to an
+                // employee (ecode issued), they don't occupy a seat -- so with e.g. 3 budgeted
+                // seats and 8 candidates competing for them, hierarchy review can proceed for
+                // all 8 in parallel; only when 3 of them have actually been issued ecodes does
+                // this check start blocking the remaining ones with "No BGT available",
+                // enforcing first-come-first-served at the moment of ecode issuance rather than
+                // blocking everyone up front just because the pipeline is oversubscribed.
+                int.TryParse(candidate.LOCATION, out var apprLocId);
+                // Part-time (company PT, PT ecodes) is outside the BGT budget: no seat condition.
+                if (!isRevertToPending && apprLocId > 0 && apprDeptId > 0 && apprDesigId > 0 && candidate.CompanyId != PartTimeCompanyId)
+                {
+                    var apprSeatCheck = await CheckSeatAvailabilityAsync(
+                        apprLocId, apprDeptId, candidate.SubDepartmentId1, candidate.SubDepartmentId2, candidate.SubDepartmentId3,
+                        apprDesigId, candidate.GROSS_SALARY, candidate.Id);
+                    var apprSeatResult = apprSeatCheck.Data as SeatAvailabilityResultDTO;
+
+                    if (!apprSeatCheck.Status || apprSeatResult == null)
+                    {
+                        return new Response
+                        {
+                            Status = false,
+                            StatusCode = HttpStatusCode.BadRequest,
+                            Message = apprSeatResult?.Message ?? "No budgeted seat available for the selected Location, Department, Sub-Department and Designation."
+                        };
+                    }
+
+                    // usp_CheckCandidateSeatAvailability exempts UPC stores (IsActive=0/NULL) and
+                    // stores opened <=60 days ago by early-returning SeatBudget=0 + IsAvailable=1
+                    // with an explanatory Message -- that combination (budget 0 but flagged
+                    // available) is the only way an exemption surfaces through this DTO, since a
+                    // genuine "no budget defined" case leaves IsAvailable=0. Honor it here so
+                    // excess/unbudgeted hiring keeps working for those stores.
+                    bool isBudgetExempt = apprSeatResult.IsAvailable && apprSeatResult.SeatBudget == 0;
+
+                    bool seatsFilledByEmployees = !isBudgetExempt && apprSeatResult.FilledByEmployees >= apprSeatResult.SeatBudget;
+                    bool salaryExceedsBudget = !isBudgetExempt && candidate.GROSS_SALARY.HasValue && apprSeatResult.MaxBudgetedSalary.HasValue &&
+                        candidate.GROSS_SALARY.Value > apprSeatResult.MaxBudgetedSalary.Value;
+
+                    if (seatsFilledByEmployees || salaryExceedsBudget)
+                    {
+                        return new Response
+                        {
+                            Status = false,
+                            StatusCode = HttpStatusCode.BadRequest,
+                            Message = seatsFilledByEmployees
+                                ? "All budgeted BGT seats for this Store / Department / Sub-Department / Designation are already filled by active employees. Please increase the budget (BGT Seat Master) before issuing another ecode."
+                                : apprSeatResult.Message ?? "Offered gross salary exceeds the budgeted salary for this seat."
+                        };
+                    }
+                }
+
+                // Sub-Department 1 is mandatory at approval/ecode-generation time whenever the
+                // candidate's department actually has sub-departments defined — mirrors the
+                // candidate form's own requiredLevel1 rule as a server-side safety net.
+                if (!isRevertToPending && candidate.SubDepartmentId1 == null && apprDeptId > 0)
+                {
+                    await using var subDeptConn = new SqlConnection(_context.Database.GetConnectionString());
+                    await subDeptConn.OpenAsync();
+                    await using var subDeptCmd = subDeptConn.CreateCommand();
+                    subDeptCmd.CommandText = "SELECT COUNT(1) FROM tblSubDepartment WHERE DepartmentId = @DepartmentId AND ISNULL(IsActive,1) = 1";
+                    subDeptCmd.Parameters.Add(new SqlParameter("@DepartmentId", apprDeptId));
+                    var subDeptCount = (int)await subDeptCmd.ExecuteScalarAsync();
+
+                    if (subDeptCount > 0)
+                    {
+                        return new Response
+                        {
+                            Status = false,
+                            StatusCode = HttpStatusCode.BadRequest,
+                            Message = "Sub-Department 1 is mandatory for this Department. Please update the candidate with a Sub-Department 1 before approving."
+                        };
+                    }
+                }
 
                 const int approvedStatusId = 1; // Assuming StatusId 1 = "Approved"
 
@@ -1232,6 +1359,20 @@ namespace HRMSAPI.Implementation
                 {
                     throw new InvalidOperationException("Candidate approval record already exists.");
                 }
+
+                // Set by the Store HR branch, which logs its own (richer) Rejected -> Pending
+                // history row. The generic cascade below must not add a second, blanker one.
+                bool revertHistoryAlreadyLogged = false;
+
+                // Status-history rows identify people by ECODE. The cascade below used to store
+                // loginDetail.EmployeeId (e.g. "117665"), which is untraceable for whoever reads
+                // the log later — and inconsistent with the older rows in the same table, which
+                // already hold ecodes (V46611, V09562). Resolve once and reuse.
+                var actorEcode = await _context.tblEmployees
+                    .Where(e => e.EmployeeId.ToString() == loginDetail.EmployeeId)
+                    .Select(e => e.Ecode)
+                    .FirstOrDefaultAsync();
+                if (string.IsNullOrWhiteSpace(actorEcode)) actorEcode = loginDetail.EmployeeId;
 
                 // Handle CLUSTER role updates
                 if (loginDetail.role == "ClusterManager")
@@ -1411,6 +1552,173 @@ namespace HRMSAPI.Implementation
                     candidateApproval.UpdatedOn = DateTime.UtcNow;
                     candidateApproval.LastUpdatedBy = loginDetail.EmployeeId;
                 }
+                // Handle STORE HR — revert-to-Pending ONLY
+                else if (loginDetail.role == "StoreHR")
+                {
+                    // Store HR is not part of the Cluster/LP/HR approval hierarchy, so it has
+                    // no stage of its own to approve or reject. The one action it gets is
+                    // pulling a rejected candidate back into the pipeline: EVERY stage that is
+                    // currently Rejected goes back to Pending, which cascades the candidate's
+                    // overall status to Pending in the block below. Stages already Approved are
+                    // left alone — undoing a genuine approval would force a needless re-review.
+                    const int rejectedCandidateStatusId = 2;
+
+                    // Belt and braces: the UI only ever offers "Move to Pending" to Store HR,
+                    // but the endpoint is reachable directly, so refuse an approve/reject here
+                    // rather than silently letting a store approve its own candidate.
+                    if ((obj.ClusterManagerApprovalStatus.HasValue && obj.ClusterManagerApprovalStatus != pendingApprovalStatusId) ||
+                        (obj.AuditApprovalStatus.HasValue && obj.AuditApprovalStatus != pendingApprovalStatusId) ||
+                        (obj.HRApprovalStatus.HasValue && obj.HRApprovalStatus != pendingApprovalStatusId))
+                    {
+                        return new Response
+                        {
+                            Status = false,
+                            StatusCode = HttpStatusCode.Forbidden,
+                            Message = "Store HR can only move a rejected candidate back to Pending. Approval and rejection stay with Cluster / LP / HR."
+                        };
+                    }
+
+                    if (candidate.StatusId != rejectedCandidateStatusId)
+                    {
+                        return new Response
+                        {
+                            Status = false,
+                            StatusCode = HttpStatusCode.BadRequest,
+                            Message = "Only a rejected candidate can be moved back to Pending."
+                        };
+                    }
+
+                    // The frontend puts the typed remark into the ReviewedBy fields (same
+                    // convention as the Cluster / HR / LP paths), so take the first one that
+                    // actually arrived. Remarks are the only trace of WHY a rejection was
+                    // undone, so require them here too — not just in the UI.
+                    var storeHrRemark = new[] { obj.ClusterManagerReviewedBy, obj.AuditReviewedBy, obj.HRReviewedBy, obj.SuperAdminRemarks }
+                        .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s))?.Trim();
+
+                    if (string.IsNullOrWhiteSpace(storeHrRemark))
+                    {
+                        return new Response
+                        {
+                            Status = false,
+                            StatusCode = HttpStatusCode.BadRequest,
+                            Message = "Remarks are mandatory to move a candidate back to Pending."
+                        };
+                    }
+
+                    var storeHrActor = actorEcode;
+                    var revertedOn = DateTime.Now;   // local time, matches the *ApprovedOn convention
+
+                    // The REJECTOR's ecode is nowhere in tblNewCandidateApproval — the *ReviewBy
+                    // columns hold the remark text with a first name ("no naps - by Bhawani(...)"),
+                    // never an ecode. Recover it from the status-history row written when the
+                    // candidate was rejected; rows written before this change stored the raw
+                    // EmployeeId there, so resolve that to an ecode as well.
+                    var rejectedByEcode = await _context.CandidateStatus_Histories
+                        .Where(h => h.ApplicantId == obj.CandidateId && h.NewStatusId == rejectedCandidateStatusId)
+                        .OrderByDescending(h => h.HistoryId)
+                        .Select(h => h.CreatedBy)
+                        .FirstOrDefaultAsync();
+
+                    if (!string.IsNullOrWhiteSpace(rejectedByEcode) && long.TryParse(rejectedByEcode, out var rejectorEmpId))
+                    {
+                        var resolved = await _context.tblEmployees
+                            .Where(e => e.EmployeeId == rejectorEmpId)
+                            .Select(e => e.Ecode)
+                            .FirstOrDefaultAsync();
+                        if (!string.IsNullOrWhiteSpace(resolved)) rejectedByEcode = resolved;
+                    }
+
+                    // Archive each rejection BEFORE overwriting it. tblNewCandidateApproval only
+                    // ever holds the LATEST value per stage, so resetting the stage would
+                    // otherwise erase who rejected the candidate, when, and why.
+                    void ArchiveRejection(string stage, DateTime? rejectedOn, string rejectedBy, string rejectionRemarks)
+                    {
+                        // CreatedDate is the REJECTION's own timestamp, not the archive time —
+                        // that is the fact being preserved. The revert row written afterwards
+                        // carries the revert timestamp.
+                        var detail = $"{stage} REJECTION (ARCHIVED ON STORE HR MOVE TO PENDING BY {storeHrActor} ON {revertedOn:dd-MMM-yyyy HH:mm}) | REJECTED BY ECODE: {(string.IsNullOrWhiteSpace(rejectedByEcode) ? "-" : rejectedByEcode)} | REJECTION REMARKS: {(string.IsNullOrWhiteSpace(rejectionRemarks) ? (string.IsNullOrWhiteSpace(rejectedBy) ? "-" : rejectedBy.Trim()) : rejectionRemarks.Trim())}";
+                        if (detail.Length > 500) detail = detail.Substring(0, 500);   // column is nvarchar(500)
+
+                        _context.CandidateStatus_Histories.Add(new CandidateStatus_History
+                        {
+                            ApplicantId = (int)obj.CandidateId,
+                            OldStatusId = pendingApprovalStatusId,
+                            OldStatusName = "Pending",
+                            NewStatusId = rejectedCandidateStatusId,
+                            NewStatusName = "Rejected",
+                            CreatedDate = rejectedOn ?? revertedOn,
+                            // The rejector owns this row (it records a rejection), not the Store
+                            // HR who archived it — that is named in the text above.
+                            CreatedBy = string.IsNullOrWhiteSpace(rejectedByEcode) ? storeHrActor : rejectedByEcode,
+                            Remarks = detail
+                        });
+                    }
+
+                    var stagesReset = new List<string>();
+
+                    if (candidateApproval.ClusterManagerApprovalStatus == rejectedCandidateStatusId)
+                    {
+                        ArchiveRejection("CLUSTER", candidateApproval.ClusterManagerApprovedOn,
+                            candidateApproval.ClusterManagerReviewBy, candidateApproval.ClusterManagerRemarks);
+
+                        candidateApproval.ClusterManagerApprovalStatus = pendingApprovalStatusId;
+                        candidateApproval.ClusterManagerReviewBy = storeHrRemark;
+                        candidateApproval.ClusterManagerRemarks = storeHrRemark;
+                        candidateApproval.ClusterManagerApprovedOn = revertedOn;
+                        stagesReset.Add("CLUSTER");
+                    }
+
+                    if (candidateApproval.AuditApprovalStatus == rejectedCandidateStatusId)
+                    {
+                        ArchiveRejection("LP", candidateApproval.AuditApprovedOn,
+                            candidateApproval.AuditReviewedBy, candidateApproval.AuditRemarks);
+
+                        candidateApproval.AuditApprovalStatus = pendingApprovalStatusId;
+                        candidateApproval.AuditReviewedBy = storeHrRemark;
+                        candidateApproval.AuditRemarks = storeHrRemark;
+                        candidateApproval.AuditApprovedOn = revertedOn;
+                        stagesReset.Add("LP");
+                    }
+
+                    if (candidateApproval.HRApprovalStatus == rejectedCandidateStatusId)
+                    {
+                        ArchiveRejection("HR", candidateApproval.HRApprovedOn,
+                            candidateApproval.HRReviewedBy, candidateApproval.HRRemarks);
+
+                        candidateApproval.HRApprovalStatus = pendingApprovalStatusId;
+                        candidateApproval.HRReviewedBy = storeHrRemark;
+                        candidateApproval.HRRemarks = storeHrRemark;
+                        candidateApproval.HRApprovedOn = revertedOn;
+                        stagesReset.Add("HR");
+                    }
+
+                    // A candidate can be Rejected with all three stages still Pending (rejected
+                    // at the applicant stage rather than by the hierarchy). Nothing to reset
+                    // then, but the overall status must still come back to Pending — the
+                    // cascade below handles it, so this is NOT an error.
+                    candidateApproval.UpdatedOn = DateTime.UtcNow;
+                    candidateApproval.LastUpdatedBy = loginDetail.EmployeeId;
+
+                    // Revert row: who moved it back, when, and why. Written here (rather than
+                    // leaning on the generic cascade row) so the acting ecode and the stages
+                    // that were reset are both recorded.
+                    var revertDetail = $"MOVED TO PENDING BY STORE HR {storeHrActor} ON {revertedOn:dd-MMM-yyyy HH:mm} | STAGES RESET: {(stagesReset.Count == 0 ? "NONE (candidate was rejected outside the Cluster/LP/HR stages)" : string.Join(", ", stagesReset))} | REMARKS: {storeHrRemark}";
+                    if (revertDetail.Length > 500) revertDetail = revertDetail.Substring(0, 500);
+
+                    _context.CandidateStatus_Histories.Add(new CandidateStatus_History
+                    {
+                        ApplicantId = (int)obj.CandidateId,
+                        OldStatusId = rejectedCandidateStatusId,
+                        OldStatusName = "Rejected",
+                        NewStatusId = pendingApprovalStatusId,
+                        NewStatusName = "Pending",
+                        CreatedDate = revertedOn,
+                        CreatedBy = storeHrActor,
+                        Remarks = revertDetail
+                    });
+
+                    revertHistoryAlreadyLogged = true;
+                }
                 else
                 {
                     return new Response
@@ -1423,8 +1731,81 @@ namespace HRMSAPI.Implementation
 
                 _context.tblNewCandidateApprovals.Update(candidateApproval);
 
+                // Any-reject-wins: if ANY hierarchy level (Cluster/Audit/HR) is Rejected, the
+                // candidate's overall status must become Rejected, regardless of the other
+                // levels' state. If a previously-rejected level is later flipped back to
+                // Approved (and no other level is currently Rejected), resume the pipeline by
+                // reverting the overall status back to Pending so it can progress again.
+                const int rejectedStatusId = 2;
+                const int pendingStatusId = 4;
+
+                bool anyLevelRejected =
+                    candidateApproval.ClusterManagerApprovalStatus == rejectedStatusId ||
+                    candidateApproval.AuditApprovalStatus == rejectedStatusId ||
+                    candidateApproval.HRApprovalStatus == rejectedStatusId;
+
+                var candidateForStatusCascade = await _context.Candidates
+                    .FirstOrDefaultAsync(c => c.Id == obj.CandidateId);
+
+                if (candidateForStatusCascade != null)
+                {
+                    var statusBeforeCascade = candidateForStatusCascade.StatusId;
+
+                    if (anyLevelRejected && candidateForStatusCascade.StatusId != rejectedStatusId)
+                    {
+                        candidateForStatusCascade.StatusId = rejectedStatusId;
+                        candidateForStatusCascade.UpdatedOn = DateTime.UtcNow;
+                        candidateForStatusCascade.UpdatedBy = loginDetail.EmployeeId;
+                        _context.Candidates.Update(candidateForStatusCascade);
+
+                        _context.CandidateStatus_Histories.Add(new CandidateStatus_History
+                        {
+                            ApplicantId = (int)obj.CandidateId,
+                            OldStatusId = statusBeforeCascade,
+                            OldStatusName = statusBeforeCascade == pendingStatusId ? "Pending" : statusBeforeCascade.ToString(),
+                            NewStatusId = rejectedStatusId,
+                            NewStatusName = "Rejected",
+                            // Rejection date, rejector's ECODE and rejection remarks — all three
+                            // were missing here: the date was recorded, but CreatedBy held the
+                            // internal EmployeeId and Remarks was left NULL, so every rejection
+                            // reason typed by a reviewer was discarded.
+                            CreatedDate = DateTime.Now,
+                            CreatedBy = actorEcode,
+                            Remarks = BuildActionRemark(obj)
+                        });
+                    }
+                    else if (!anyLevelRejected && candidateForStatusCascade.StatusId == rejectedStatusId)
+                    {
+                        candidateForStatusCascade.StatusId = pendingStatusId;
+                        candidateForStatusCascade.UpdatedOn = DateTime.UtcNow;
+                        candidateForStatusCascade.UpdatedBy = loginDetail.EmployeeId;
+                        _context.Candidates.Update(candidateForStatusCascade);
+
+                        // Store HR already logged this transition with the acting ecode, the
+                        // stages it reset and the remark, so don't duplicate it here.
+                        if (!revertHistoryAlreadyLogged)
+                        {
+                            _context.CandidateStatus_Histories.Add(new CandidateStatus_History
+                            {
+                                ApplicantId = (int)obj.CandidateId,
+                                OldStatusId = rejectedStatusId,
+                                OldStatusName = "Rejected",
+                                NewStatusId = pendingStatusId,
+                                NewStatusName = "Pending",
+                                CreatedDate = DateTime.Now,
+                                CreatedBy = actorEcode,
+                                // Reason the rejection was undone. Cluster / HR / LP put the
+                                // typed remark in their ReviewedBy field, same as the approval
+                                // path; without this the row said only "Rejected -> Pending".
+                                Remarks = BuildActionRemark(obj)
+                            });
+                        }
+                    }
+                }
+
                 // Create employee when all three approvals are received (StatusId = 1)
-                if (candidateApproval.ClusterManagerApprovalStatus == approvedStatusId &&
+                if (!anyLevelRejected &&
+                    candidateApproval.ClusterManagerApprovalStatus == approvedStatusId &&
                     candidateApproval.AuditApprovalStatus == approvedStatusId &&
                     candidateApproval.HRApprovalStatus == approvedStatusId)
                 {
@@ -1645,6 +2026,23 @@ namespace HRMSAPI.Implementation
                     {
                         newEmployee.Password = defaultPassword; // Store plain text password
                         _context.tblEmployees.Update(newEmployee);
+
+                        // Carry the V2 Parivar role picked on the candidate page onto the
+                        // new employee. RECORD-ONLY: the default portal/RBAC role the
+                        // conversion proc assigns in tblEmployeeRole is left exactly as it
+                        // is, so this cannot grant a new joiner any access.
+                        // A role can be renamed or removed between the candidate being
+                        // saved and joining; only a role that still exists is carried over.
+                        if (candidate.RoleMasterId.HasValue && candidate.RoleMasterId.Value > 0)
+                        {
+                            var v2RoleExists = await _context.tblRoleMasters
+                                .AnyAsync(r => r.RoleMasterId == candidate.RoleMasterId.Value);
+
+                            if (v2RoleExists)
+                            {
+                                newEmployee.RoleMasterId = candidate.RoleMasterId.Value;
+                            }
+                        }
                     }
 
                     // Update Candidate Status
@@ -1734,6 +2132,81 @@ namespace HRMSAPI.Implementation
                     return (false, $"Designation '{desg.DesignationName}' is inactive. Please select an active designation.");
             }
             return (true, null);
+        }
+
+        // tblCompany 3 = "PT" (part-time, PT ecodes). 20-Nov-2026: part-time hires join without
+        // any BGT seat condition -- the BGT Seat Master budgets full-time seats only.
+        private const int PartTimeCompanyId = 3;
+
+        // "Freeze the budget": is there an unfilled BGT seat for this Store + Department +
+        // Sub-Department(1/2/3) + Designation? Backed by usp_CheckCandidateSeatAvailability
+        // (new, additive proc — counts active employees AND active/in-pipeline candidates
+        // against the budgeted seat count).
+        public async Task<Response> CheckSeatAvailabilityAsync(int locationId, int departmentId, int? subDepartmentId1, int? subDepartmentId2, int? subDepartmentId3, int designationId, decimal? salary, long? excludeCandidateId)
+        {
+            try
+            {
+                // Dedicated connection (not _context's shared one) — callers like UpdateData and
+                // CandidateInitiate already have an EF transaction open on the shared connection when
+                // they call this, and without MultipleActiveResultSets the raw ADO command below would
+                // collide with it and throw.
+                await using var conn = new SqlConnection(_context.Database.GetConnectionString());
+                await conn.OpenAsync();
+
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = "dbo.usp_CheckCandidateSeatAvailability";
+                cmd.CommandType = System.Data.CommandType.StoredProcedure;
+
+                cmd.Parameters.Add(new SqlParameter("@LocationId", locationId));
+                cmd.Parameters.Add(new SqlParameter("@DepartmentId", departmentId));
+                cmd.Parameters.Add(new SqlParameter("@SubDepartmentId1", System.Data.SqlDbType.Int) { Value = (object?)subDepartmentId1 ?? DBNull.Value });
+                cmd.Parameters.Add(new SqlParameter("@SubDepartmentId2", System.Data.SqlDbType.Int) { Value = (object?)subDepartmentId2 ?? DBNull.Value });
+                cmd.Parameters.Add(new SqlParameter("@SubDepartmentId3", System.Data.SqlDbType.Int) { Value = (object?)subDepartmentId3 ?? DBNull.Value });
+                cmd.Parameters.Add(new SqlParameter("@DesignationId", designationId));
+                cmd.Parameters.Add(new SqlParameter("@Salary", System.Data.SqlDbType.Decimal) { Value = (object?)salary ?? DBNull.Value });
+                cmd.Parameters.Add(new SqlParameter("@ExcludeCandidateId", System.Data.SqlDbType.BigInt) { Value = (object?)excludeCandidateId ?? DBNull.Value });
+
+                SeatAvailabilityResultDTO? result = null;
+                await using (var reader = await cmd.ExecuteReaderAsync())
+                {
+                    if (await reader.ReadAsync())
+                    {
+                        result = new SeatAvailabilityResultDTO
+                        {
+                            SeatBudget = reader.GetInt32(reader.GetOrdinal("SeatBudget")),
+                            FilledByEmployees = reader.GetInt32(reader.GetOrdinal("FilledByEmployees")),
+                            FilledByCandidates = reader.GetInt32(reader.GetOrdinal("FilledByCandidates")),
+                            Occupied = reader.GetInt32(reader.GetOrdinal("Occupied")),
+                            Vacancy = reader.GetInt32(reader.GetOrdinal("Vacancy")),
+                            MaxBudgetedSalary = reader.IsDBNull(reader.GetOrdinal("MaxBudgetedSalary")) ? null : reader.GetDecimal(reader.GetOrdinal("MaxBudgetedSalary")),
+                            IsAvailable = reader.GetBoolean(reader.GetOrdinal("IsAvailable")),
+                            LocationName = reader.IsDBNull(reader.GetOrdinal("LocationName")) ? null : reader.GetString(reader.GetOrdinal("LocationName")),
+                            DepartmentName = reader.IsDBNull(reader.GetOrdinal("DepartmentName")) ? null : reader.GetString(reader.GetOrdinal("DepartmentName")),
+                            SubDepartmentName1 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName1")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName1")),
+                            SubDepartmentName2 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName2")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName2")),
+                            SubDepartmentName3 = reader.IsDBNull(reader.GetOrdinal("SubDepartmentName3")) ? null : reader.GetString(reader.GetOrdinal("SubDepartmentName3")),
+                            DesignationName = reader.IsDBNull(reader.GetOrdinal("DesignationName")) ? null : reader.GetString(reader.GetOrdinal("DesignationName")),
+                            Message = reader.IsDBNull(reader.GetOrdinal("Message")) ? null : reader.GetString(reader.GetOrdinal("Message")),
+                        };
+                    }
+                }
+
+                return new Response
+                {
+                    Status = true,
+                    StatusCode = HttpStatusCode.OK,
+                    Data = result
+                };
+            }
+            catch (Exception ex)
+            {
+                return new Response
+                {
+                    Status = false,
+                    StatusCode = HttpStatusCode.InternalServerError,
+                    Message = ex.Message
+                };
+            }
         }
 
         public async Task<Response> GetCandidateInfo(int candidateID)
@@ -1870,6 +2343,9 @@ namespace HRMSAPI.Implementation
                     ESICApplicable = candidateEntity.ESICApplicable ?? false,
                     companyId = candidateEntity.CompanyId,
                     ShiftID = candidateEntity.ShiftID ?? 0,
+                    // No ?? fallback: the V2 Parivar Role field is optional, and null has
+                    // to stay null so the form shows it empty rather than picking a role.
+                    RoleMasterId = candidateEntity.RoleMasterId,
                     IsUANRegistered = candidateEntity.IsUANRegistered ?? false,
                     PreferredLocation = candidateEntity.PreferredLocation ?? "",
                     AoCode = candidateEntity.AOCode ?? ""
@@ -2566,6 +3042,7 @@ namespace HRMSAPI.Implementation
             string searchTerm = "")
         {
             searchTerm = searchTerm?.Trim().ToLower();
+            var connStr = _context.Database.GetConnectionString();
             var connection = _context.Database.GetDbConnection();
 
             // Resume / offer-letter files are hosted on the production server only.
@@ -2597,6 +3074,18 @@ namespace HRMSAPI.Implementation
                 ? Convert.ToInt32(loginDetail.EmployeeId)
                 : (int?)null;
 
+            // The main list proc and the applicant-form enrichment query used to run serially
+            // on one connection (proc -> wait -> enrichment), which on a large/unfiltered export
+            // adds up to one very long request — the same shape that trips an upstream timeout
+            // (seen in prod as a "CORS error"/net::ERR_FAILED, since the connection gets killed
+            // before a response can be sent). The enrichment query previously filtered by the IDs
+            // returned from the main proc, which forced it to wait; it now pulls unconditionally
+            // (all candidates) instead, so it has no dependency on the main proc's result and both
+            // can run concurrently on separate connections. Same SQL, same final merged output —
+            // no stored procedure or data was changed.
+            await using var enrichConn = new SqlConnection(connStr);
+            await enrichConn.OpenAsync();
+
             await using var command = connection.CreateCommand();
             command.CommandText = "dbo.sp_GetApplicantListNew01";
             command.CommandType = CommandType.StoredProcedure;
@@ -2612,10 +3101,62 @@ namespace HRMSAPI.Implementation
             command.Parameters.Add(new SqlParameter("@RoleId", SqlDbType.Int) { Value = (object?)roleId ?? DBNull.Value });
             command.Parameters.Add(new SqlParameter("@EmployeeId", SqlDbType.Int) { Value = (object?)employeeId ?? DBNull.Value });
 
-            using var reader = await command.ExecuteReaderAsync();
+            await using var enrichCmd = enrichConn.CreateCommand();
+            enrichCmd.CommandTimeout = 120;
+            // Only the fields captured on the applicant form (i.e. that actually hold data
+            // for applicants). Onboarding-only fields (PAN/Bank/Gender/etc.) are excluded
+            // because they are never populated at apply time.
+            enrichCmd.CommandText = @"
+SELECT c.Id,
+    dept.DepartmentName                         AS [Department],
+    c.[MARITIAL STATUS]                         AS [Marital Status],
+    c.[HIGHEST QUALIFICATION]                   AS [Highest Qualification],
+    c.[PRESENT ADDRESS]                         AS [Present Address],
+    c.SalaryExpectation                         AS [Salary Expectation],
+    c.TotalExperience                           AS [Total Experience],
+    c.[Source]                                  AS [Source],
+    c.ReferenceEmployee                         AS [Reference Employee],
+    xp.[Name of Company]                        AS [Current Company],
+    xp.[Position Held]                          AS [Current Designation],
+    xp.[From]                                   AS [Prev From],
+    xp.[To]                                     AS [Prev To],
+    xp.[Last CTC]                               AS [Current Salary],
+    xp.[InHand]                                 AS [Prev In Hand],
+    xp.[Expected_CTC]                           AS [Expected CTC],
+    docs.[AttachmentCount]                      AS [Attachment Count],
+    docs.[AttachmentList]                       AS [Attachments]
+FROM Candidate c
+LEFT JOIN tblDepartment dept ON TRY_CAST(c.DEPARTMENT AS INT) = dept.DepartmentId
+OUTER APPLY (
+    SELECT TOP 1 e.[Name of Company], e.[Position Held], e.[From], e.[To], e.[Last CTC], e.[InHand], e.[Expected_CTC]
+    FROM tblExperience e WHERE e.CID = c.Id AND ISNULL(e.IsDeleted,0)=0
+    ORDER BY e.ID DESC
+) xp
+-- All uploaded documents for the candidate (resume, Aadhar, PAN, education, ...).
+-- Emitted as 'FileType=FilePath' pairs separated by '|'; the export turns each
+-- path into a full URL against the configured Reports:ResumeBaseUrl.
+OUTER APPLY (
+    SELECT COUNT(*) AS [AttachmentCount],
+           STRING_AGG(CONCAT(ISNULL(NULLIF(d.FileType,''),'Document'), '=', d.FilePath), '|') AS [AttachmentList]
+    FROM CanidateDocs d
+    WHERE d.CId = c.Id
+      AND ISNULL(d.IsDeleted,0) = 0
+      AND NULLIF(LTRIM(RTRIM(d.FilePath)),'') IS NOT NULL
+) docs";
+
+            var mainReaderTask = command.ExecuteReaderAsync();
+            var extra = new DataTable();
+            var enrichTask = Task.Run(async () =>
+            {
+                using var er = await enrichCmd.ExecuteReaderAsync();
+                extra.Load(er);
+            });
+
+            using var reader = await mainReaderTask;
 
             if (!await reader.ReadAsync())
             {
+                await enrichTask;
                 using var emptyWb = new XLWorkbook();
                 var wsEmpty = emptyWb.Worksheets.Add("Applicants");
                 using var emptyStream = new MemoryStream();
@@ -2627,6 +3168,31 @@ namespace HRMSAPI.Implementation
 
             var dt = new DataTable();
             dt.Load(reader);
+            reader.Close();
+
+            await enrichTask;
+
+            // ---- Enrich with the full applicant-form fields from the Candidate table ----
+            // The list SP returns only a subset; the export must show all applicant-form data
+            // (Department name, personal/contact/address, govt IDs, bank, previous employment,
+            // salary breakup, references, family, qualification). Read-only side query, matched by Id.
+            if (dt.Columns.Contains("ID") && dt.Rows.Count > 0 && extra.Rows.Count > 0)
+            {
+                var extraMap = new Dictionary<string, DataRow>();
+                foreach (DataRow ex in extra.Rows) extraMap[ex["Id"].ToString()] = ex;
+
+                foreach (DataColumn ec in extra.Columns)
+                {
+                    if (string.Equals(ec.ColumnName, "Id", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!dt.Columns.Contains(ec.ColumnName)) dt.Columns.Add(ec.ColumnName, typeof(string));
+                    foreach (DataRow dr in dt.Rows)
+                    {
+                        var key = dr["ID"]?.ToString();
+                        if (key != null && extraMap.TryGetValue(key, out var src) && src[ec.ColumnName] != DBNull.Value)
+                            dr[ec.ColumnName] = src[ec.ColumnName].ToString();
+                    }
+                }
+            }
 
             using var workbook = new XLWorkbook();
             var worksheet = workbook.Worksheets.Add("Applicants");
@@ -2634,7 +3200,21 @@ namespace HRMSAPI.Implementation
             var exportColumns = dt.Columns
                 .Cast<DataColumn>()
                 .Where(c => !IsPrimaryKeyColumn(c.ColumnName))
+                // Hide the raw Designation ID column (the resolved DesignationName is shown instead).
+                .Where(c => !string.Equals(c.ColumnName, "Designation", StringComparison.OrdinalIgnoreCase))
                 .ToList();
+
+            // Show Department right beside Designation (name) — side by side.
+            {
+                var deptCol = exportColumns.FirstOrDefault(c => string.Equals(c.ColumnName, "Department", StringComparison.OrdinalIgnoreCase));
+                if (deptCol != null)
+                {
+                    exportColumns.Remove(deptCol);
+                    var desigIdx = exportColumns.FindIndex(c => string.Equals(c.ColumnName, "DesignationName", StringComparison.OrdinalIgnoreCase));
+                    if (desigIdx >= 0) exportColumns.Insert(desigIdx + 1, deptCol);
+                    else exportColumns.Add(deptCol);
+                }
+            }
 
             // Identify document-link columns by NAME — column positions shift after
             // IsPrimaryKeyColumn filtering, so a hard-coded index lands on the wrong
@@ -2657,6 +3237,19 @@ namespace HRMSAPI.Implementation
                 IdxOf("ClusterActionedOn"),
                 IdxOf("HrActionedOn"),
             };
+
+            var attachmentsColIdx = IdxOf("Attachments");
+
+            // DB stores Windows-style relative paths ("92975_user@x.com\Resume\foo.pdf").
+            // Normalize separators, URL-encode each segment, prepend the production base
+            // URL (where the files actually live). Shared by the resume/offer-letter
+            // columns and the attachment list.
+            string ToFileUrl(string rawPath)
+            {
+                var normalized = rawPath.Replace('\\', '/').TrimStart('/');
+                var encoded = string.Join("/", normalized.Split('/').Select(Uri.EscapeDataString));
+                return baseUrl.TrimEnd('/') + "/" + encoded;
+            }
 
             string ApprovalStatusText(object raw)
             {
@@ -2700,6 +3293,44 @@ namespace HRMSAPI.Implementation
                         continue;
                     }
 
+                    if (col == attachmentsColIdx)
+                    {
+                        // 'FileType=FilePath' pairs joined by '|' -> one "Type: url" per
+                        // line. A cell can hold only one hyperlink, so with several
+                        // documents the URLs are written as text (still copy/pasteable);
+                        // a single attachment gets a real clickable link.
+                        var raw = value.ToString();
+                        if (string.IsNullOrWhiteSpace(raw))
+                        {
+                            cell.Value = string.Empty;
+                            continue;
+                        }
+
+                        var entries = raw.Split('|', StringSplitOptions.RemoveEmptyEntries)
+                            .Select(pair =>
+                            {
+                                var sep = pair.IndexOf('=');
+                                var type = sep > 0 ? pair.Substring(0, sep) : "Document";
+                                var path = sep > 0 ? pair.Substring(sep + 1) : pair;
+                                return (Type: type, Url: ToFileUrl(path));
+                            })
+                            .ToList();
+
+                        if (entries.Count == 1)
+                        {
+                            cell.Value = entries[0].Type;
+                            cell.SetHyperlink(new XLHyperlink(entries[0].Url));
+                            cell.Style.Font.FontColor = XLColor.Blue;
+                            cell.Style.Font.Underline = XLFontUnderlineValues.Single;
+                        }
+                        else
+                        {
+                            cell.Value = string.Join("\n", entries.Select(e => $"{e.Type}: {e.Url}"));
+                            cell.Style.Alignment.WrapText = true;
+                        }
+                        continue;
+                    }
+
                     if (col == resumeColIdx || col == offerLetterColIdx)
                     {
                         var rawPath = value.ToString();
@@ -2709,14 +3340,7 @@ namespace HRMSAPI.Implementation
                             continue;
                         }
 
-                        // DB stores Windows-style relative paths
-                        // ("92975_user@x.com\Resume\18052026_foo.pdf"). Convert to a
-                        // URL: normalize separators, URL-encode each segment, prepend
-                        // the production base URL (where the file actually exists).
-                        var normalized = rawPath.Replace('\\', '/').TrimStart('/');
-                        var encoded = string.Join("/",
-                            normalized.Split('/').Select(Uri.EscapeDataString));
-                        var url = baseUrl.TrimEnd('/') + "/" + encoded;
+                        var url = ToFileUrl(rawPath);
 
                         var displayName = Path.GetFileName(rawPath.Replace('\\', '/'));
                         if (string.IsNullOrEmpty(displayName)) displayName = url;
@@ -3510,6 +4134,13 @@ namespace HRMSAPI.Implementation
                     // Second result set: applicants
                     if (await reader.NextResultAsync())
                     {
+                        // sp_GetApplicantListNew01 does not return every optional column on
+                        // all deployments, so probe the result shape once and read the
+                        // optional ones defensively — a missing column must not throw.
+                        var availableColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        for (int i = 0; i < reader.FieldCount; i++)
+                            availableColumns.Add(reader.GetName(i));
+
                         while (await reader.ReadAsync())
                         {
                             var dto = new ApplicantDetailDto
@@ -3522,6 +4153,9 @@ namespace HRMSAPI.Implementation
                                 Email = reader["Email"]?.ToString(),
                                 IsReopenAllowed = reader["IsReopenAllowed"] != DBNull.Value ? Convert.ToBoolean(reader["IsReopenAllowed"]) : (bool?)null,
                                 Designation = reader["Designation"]?.ToString(),
+                                Department = availableColumns.Contains("DEPARTMENT") && reader["DEPARTMENT"] != DBNull.Value
+                                    ? reader["DEPARTMENT"].ToString()
+                                    : null,
                                 DOB = reader["DOB"] != DBNull.Value ? (DateTime?)reader["DOB"] : null,
                                 StatusId = reader["StatusId"] != DBNull.Value ? Convert.ToInt32(reader["StatusId"]) : 0,
                                 DesignationName = reader["DesignationName"]?.ToString(),
@@ -3638,12 +4272,19 @@ namespace HRMSAPI.Implementation
             using var trans = await _context.Database.BeginTransactionAsync();
             try
             {
+                // Every newly submitted candidate/applicant form is stored UPPERCASE so new
+                // records match the existing data (see UpperCaseNormalizer for what is skipped
+                // and why -- passwords, document paths and *Json payloads must NOT be touched).
+                HRMSAPI.Utility.UpperCaseNormalizer.Apply(candidateUpdate);
+
                 var rreportHeadEcode = _context.tblEmployees
                                   .Where(a => a.EmployeeId == candidateUpdate.reportingHeadId)
                                   .Select(r => r.Ecode)
                                   .FirstOrDefault() ?? "";
                 long location = Convert.ToInt64(candidateUpdate.location);
-                long department = Convert.ToInt64(candidateUpdate.department);
+                // Department is optional (e.g. store-code logins submit no department at all) —
+                // tolerate blank/missing instead of throwing, and treat 0 as "not provided" below.
+                long department = long.TryParse(candidateUpdate.department, out var _dept) ? _dept : 0;
                 long designation = Convert.ToInt64(candidateUpdate.designation);
                 decimal salary = Convert.ToDecimal(candidateUpdate.grossSalary);
                 // Input validation
@@ -3659,7 +4300,9 @@ namespace HRMSAPI.Implementation
                 }
 
                 // Active-only enforcement: reject inactive department/designation.
-                var (deptDesigOk, deptDesigErr) = await ValidateDeptDesigActiveAsync((int)department, (int)designation);
+                // Department check is skipped when no department was submitted (e.g. store logins).
+                var (deptDesigOk, deptDesigErr) = await ValidateDeptDesigActiveAsync(
+                    department > 0 ? (int?)department : null, (int)designation);
                 if (!deptDesigOk)
                 {
                     return new Response
@@ -3675,52 +4318,29 @@ namespace HRMSAPI.Implementation
 
                 if (isNewEntry)
                 {
+                    // Budget freeze: block hiring into a Store+Department+SubDepartment+Designation
+                    // combo with no unfilled BGT seat.
+                    int? subDept1 = int.TryParse(candidateUpdate.subDepartmentId1, out var _sd1) ? _sd1 : (int?)null;
+                    int? subDept2 = int.TryParse(candidateUpdate.subDepartmentId2, out var _sd2) ? _sd2 : (int?)null;
+                    int? subDept3 = int.TryParse(candidateUpdate.subDepartmentId3, out var _sd3) ? _sd3 : (int?)null;
 
-                    //if (location < 1 || department < 1 || designation < 1 || salary < Convert.ToDecimal(1.00)) {
-                    //    return new Response
-                    //    {
-                    //        Status = false,
-                    //        Message = "Either Location,Department or Designation mapping is not correct, or Salary is not particularly defined in candidate data..."
-                    //    };
-                    //}
-                    //                var isAllowed = await _context.Database
-                    //.SqlQueryRaw<bool>(
-                    //    "SELECT CAST(dbo.fn_IsVacancyShorter({0}, {1}, {2}, {3}) AS BIT) AS Value",
-                    //    location, department, designation, salary)
-                    //.FirstOrDefaultAsync();
-
-                    //                if (!isAllowed)
-                    //                {
-                    //                    return new Response
-                    //                    {
-                    //                        Status = false,
-                    //                        Message = "No vacancy available or Salary Gross exceeds budgeted"
-                    //                    };
-                    //                }
-
-
-                    //if(result)
-                    // Generate new ApplicantId
-
-                    //By Gautam
-
-        //            var canCreate = await _context.Database.SqlQueryRaw<int>(
-        //@"SELECT [Value]FROM (SELECT CAST(dbo.fn_CanCreateCandidate({0},{1},{2}) AS INT) AS [Value]) s",
-        //                    candidateUpdate.location,
-        //                    candidateUpdate.department,
-        //                    candidateUpdate.designation
-        //                    ).FirstOrDefaultAsync();
-
-        //            if (canCreate == 0)
-        //            {
-        //                await trans.RollbackAsync();
-        //                return new Response
-        //                {
-        //                    Status = false,
-        //                    StatusCode = System.Net.HttpStatusCode.BadRequest,
-        //                    Message = "No vacant seat available for the selected Location, Department and Designation."
-        //                };
-        //            }
+                    // Skipped when no department was submitted (e.g. store logins) — there's
+                    // nothing to check a BGT seat against without a department.
+                    // Part-time (company PT, PT ecodes) is outside the BGT budget: no seat condition.
+                    if (location > 0 && department > 0 && designation > 0 && candidateUpdate.companyId != PartTimeCompanyId)
+                    {
+                        var seatCheck = await CheckSeatAvailabilityAsync((int)location, (int)department, subDept1, subDept2, subDept3, (int)designation, salary, null);
+                        var seatResult = seatCheck.Data as SeatAvailabilityResultDTO;
+                        if (!seatCheck.Status || seatResult == null || !seatResult.IsAvailable)
+                        {
+                            return new Response
+                            {
+                                Status = false,
+                                StatusCode = System.Net.HttpStatusCode.BadRequest,
+                                Message = seatResult?.Message ?? "No budgeted seat available for the selected Location, Department, Sub-Department and Designation."
+                            };
+                        }
+                    }
 
                     var lastApplicant = await _context.Candidates.AsNoTracking().AsQueryable()
                         .Where(row => row.IsActive == true && row.IsDeleted == false)
@@ -4100,6 +4720,9 @@ namespace HRMSAPI.Implementation
             data.DifferentlyAbledRemarks = update.differentlyAbledRemarks ?? data.DifferentlyAbledRemarks;
             data.SkillType = update.skillType ?? data.SkillType;
             data.ShiftID = update.ShiftID ?? data.ShiftID;
+            // Optional V2 Parivar role pick; ?? keeps the stored value when the form
+            // does not send one, matching how every other optional field here behaves.
+            data.RoleMasterId = update.RoleMasterId ?? data.RoleMasterId;
             data.Source = update.Source ?? data.Source;
             data.ReferenceEmployee = update.ReferenceEmployee ?? data.ReferenceEmployee;
             data.IsUANRegistered = update.IsUANRegistered;
@@ -4119,6 +4742,13 @@ namespace HRMSAPI.Implementation
             data.Source = update.Source ?? data.Source;
             data.CurrentLocation = update.CurrentLocation ?? data.CurrentLocation;
             data.PreferredLocation = update.PreferredLocation ?? data.PreferredLocation;
+
+            // Current employment. Previously the applicant form posted these under names
+            // the DTO did not declare, so model binding dropped them silently and the
+            // columns stayed empty in both the grid and the Excel export.
+            data.COMPANY_1 = update.company1 ?? data.COMPANY_1;
+            data.POSITION_HELD_IN_PREVIOUS_COMPANY = update.positionHeldInPreviousCompany ?? data.POSITION_HELD_IN_PREVIOUS_COMPANY;
+            data.LAST_CTC_ANNUAL_ = update.lastCtcAnnual ?? data.LAST_CTC_ANNUAL_;
 
         }
         private void UpdateDocumentFlags(HRMSAPI.Data.Candidate data, bool isPassportUploaded, bool isLast3Slips,
@@ -4319,14 +4949,23 @@ namespace HRMSAPI.Implementation
         {
             try
             {
+                // Remarks are mandatory in the UI; enforce it here too so the API
+                // cannot be used to reopen without a reason.
+                var remarks = (dto.Remarks ?? string.Empty).Trim();
+                if (remarks.Length == 0)
+                    throw new InvalidOperationException("Remarks are mandatory to reopen a candidate.");
+                if (remarks.Length > 500)
+                    remarks = remarks.Substring(0, 500);   // column is nvarchar(500)
+
                 var candidate = await _context.Candidates
                 .FirstOrDefaultAsync(x => x.Id == dto.CandidateId && x.IsDeleted == false);
 
                 if (candidate == null)
-                    throw new Exception("Candidate not found");
+                    throw new InvalidOperationException("Candidate not found.");
 
                 if (candidate.StatusId != 2)
-                    throw new Exception("Only rejected candidates can be reopened");
+                    throw new InvalidOperationException(
+                        $"Only rejected candidates can be reopened. This candidate is currently status {candidate.StatusId}.");
 
                 string? ename = await _context.tblEmployees
                     .Where(e => e.EmployeeId.ToString() == loginDetail.EmployeeId)
@@ -4343,7 +4982,8 @@ namespace HRMSAPI.Implementation
                     OldStatusId = 2,
                     OldStatusName = "Rejected",
                     CreatedDate = DateTime.Now,
-                    CreatedBy = ename
+                    CreatedBy = ename,
+                    Remarks = remarks          // 2026-09-02: previously discarded
                 };
 
                 _context.CandidateStatus_Histories.Add(history);
@@ -4351,9 +4991,16 @@ namespace HRMSAPI.Implementation
                 await _context.SaveChangesAsync();
                 return true;
             }
+            // Validation failures carry a message the user can act on ("Only rejected
+            // candidates can be reopened"), so let them through instead of masking
+            // them with a generic string the way this used to.
+            catch (InvalidOperationException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                throw new Exception("Some error occured");
+                throw new Exception($"Failed to reopen candidate {dto.CandidateId}: {ex.Message}", ex);
             }
 
         }

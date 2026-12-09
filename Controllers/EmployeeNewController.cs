@@ -58,8 +58,17 @@ namespace HRMSAPI.Controllers
                     return BadRequest("Authentication Fails");
                 }
 
+                var (pageOk, scope) = await EmployeesMasterScopeAsync();
+                if (!pageOk) return NoEmployeeAccess();
+
                 var (employees, totalCount, currentPageNumber) = await _uow.EmployeeList(pageNumber, pageSize, searchTerm);
                 _logger.LogInformation("Employee list fetched successfully. TotalCount: {TotalCount}, CurrentPageNumber: {CurrentPageNumber}", totalCount, currentPageNumber);
+
+                if (scope != null && !scope.All)
+                {
+                    var visible = InScope(employees, scope);
+                    return Ok(new { Employees = visible, TotalCount = (long)visible.Count, CurrentPageNumber = currentPageNumber });
+                }
 
                 return Ok(new
                 {
@@ -96,6 +105,19 @@ namespace HRMSAPI.Controllers
                 var loginDetail = AuthenticUserDetails.GetCurrentUserDetails(userIdentity);
                 var updatedBy = userIdentity.FindFirst("EmployeeId")?.Value;
                 _logger.LogInformation("Processing GetEmployeeOrCandidateById for ID: {Id} by employee ID: {EmployeeId}", candidateId, updatedBy);
+
+                // Who may read this record (19-Oct-2026): an employee may always read their own
+                // record (My Profile). Another employee: Employees Master page + inside the caller's
+                // scope. A candidate: Employees Master or Candidate List page.
+                bool allowed = isCandidate
+                    ? await EmployeeDataAccess.HasPageAsync(ConnStr, loginDetail?.role ?? string.Empty,
+                          EmployeeDataAccess.EmployeesMasterPage, EmployeeDataAccess.CandidateListPage)
+                    : await EmployeeDataAccess.CanReadEmployeeAsync(ConnStr, User, candidateId);
+                if (!allowed)
+                {
+                    _logger.LogWarning("GetEmployeeOrCandidateById denied for ID {Id} (isCandidate {IsCandidate}) to employee {EmployeeId}", candidateId, isCandidate, updatedBy);
+                    return NoEmployeeAccess();
+                }
 
                 var res = await _uow.GetEmployeeOrCandidateById(candidateId, isCandidate);
                 _logger.LogInformation("GetEmployeeOrCandidateById completed for ID: {Id} with status: {Status}, StatusCode: {StatusCode}",
@@ -169,7 +191,8 @@ namespace HRMSAPI.Controllers
                     return BuildFileValidationErrorResponse(validationError);
                 }
 
-                var result = await _uow.UpdateEmployee(details, files, updatedBy);
+                // loginDetail.role gates the "V2 Parivar Role" field (IT Superadmin only).
+                var result = await _uow.UpdateEmployee(details, files, updatedBy, loginDetail?.role);
                 _logger.LogInformation("UpdateEmployee completed for employee ID: {EmployeeId} with status: {Status}, StatusCode: {StatusCode}",
                     updatedBy, result.Status, result.Code);
 
@@ -323,7 +346,8 @@ namespace HRMSAPI.Controllers
                 var updatedBy = userIdentity.FindFirst("EmployeeId")?.Value;
                 _logger.LogInformation("Processing UpdateEmployeeWithExcel for employee ID: {EmployeeId}", updatedBy);
 
-                var result = await _uow.UpdateEmployeeWithExcel(file, updatedBy);
+                // loginDetail.role gates the optional "V2 Parivar Role" column (IT Superadmin only).
+                var result = await _uow.UpdateEmployeeWithExcel(file, updatedBy, loginDetail?.role);
                 _logger.LogInformation("UpdateEmployeeWithExcel completed for employee ID: {EmployeeId} with status: {Status}, StatusCode: {StatusCode}",
                     updatedBy, result.Status, result.Code);
 
@@ -336,6 +360,81 @@ namespace HRMSAPI.Controllers
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error updating employee with Excel for employee ID: {EmployeeId}", HttpContext.User.FindFirst("EmployeeId")?.Value);
+                return StatusCode(500, new { Status = false, Message = ex.Message });
+            }
+        }
+
+        /// <summary>
+        /// The current NOC for an inactive employee, if one has been uploaded.
+        /// Returns HasNoc = false rather than 404 when there is none, so the UI can
+        /// show an empty state without treating it as an error.
+        /// </summary>
+        // RBAC: gated on the Employee Master page (/employees/list -> SubModule 1
+        // "Employees Master"). Anyone who can open Employee Master can read and
+        // upload an NOC; anyone who cannot gets 403. Master / SuperAdmin /
+        // IT Superadmin bypass, as they do for every other page.
+        [HttpGet]
+        [Route("GetInactiveEmployeeNoc"), Authorize]
+        [RequirePageAccess("/employees/list")]
+        public async Task<IActionResult> GetInactiveEmployeeNoc([FromQuery] long employeeId)
+        {
+            try
+            {
+                if (employeeId <= 0)
+                    return BadRequest(new { Status = false, Message = "employeeId is required" });
+
+                var result = await _uow.GetInactiveEmployeeNocAsync(employeeId);
+                return StatusCode((int)result.Code, new
+                {
+                    Status = result.Status,
+                    Message = result.Message,
+                    Data = result.Data
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error fetching NOC for employee {EmployeeId}", employeeId);
+                return StatusCode(500, new { Status = false, Message = ex.Message });
+            }
+        }
+
+        /// <summary>
+        /// Upload (or replace) the NOC for an inactive employee. Available to anyone
+        /// with Employee Master access, matching the rest of the Inactive tab.
+        /// Replacing soft-deletes the previous NOC; nothing is hard-deleted.
+        /// </summary>
+        [HttpPost]
+        [Route("UploadInactiveEmployeeNoc"), Authorize]
+        [RequirePageAccess("/employees/list")]
+        // file is deliberately nullable: with <Nullable>enable</Nullable> a non-nullable
+        // IFormFile is implicitly required, so model validation would reject a missing
+        // file with an empty 400 before the service could return a readable message.
+        public async Task<IActionResult> UploadInactiveEmployeeNoc([FromForm] long employeeId, [FromForm] IFormFile? file)
+        {
+            try
+            {
+                var userIdentity = User.Identity as ClaimsIdentity;
+                if (userIdentity == null || !userIdentity.IsAuthenticated)
+                    return Unauthorized(new { Status = false, Message = "User is not authenticated" });
+
+                if (employeeId <= 0)
+                    return BadRequest(new { Status = false, Message = "employeeId is required" });
+
+                var uploadedBy = userIdentity.FindFirst("EmployeeId")?.Value;
+                var result = await _uow.UploadInactiveEmployeeNocAsync(employeeId, file, uploadedBy);
+
+                _logger.LogInformation("NOC upload for employee {EmployeeId} by {By}: {Status}",
+                    employeeId, uploadedBy, result.Status);
+
+                return StatusCode((int)result.Code, new
+                {
+                    Status = result.Status,
+                    Message = result.Message
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error uploading NOC for employee {EmployeeId}", employeeId);
                 return StatusCode(500, new { Status = false, Message = ex.Message });
             }
         }
@@ -354,7 +453,9 @@ namespace HRMSAPI.Controllers
                 }
 
                 var createdBy = userIdentity.FindFirst("EmployeeId")?.Value;
-                var result = await _uow.BulkInsertEmployeesWithExcel(file, createdBy);
+                // loginDetail.role gates the optional "V2 Parivar Role" column (IT Superadmin only).
+                var loginDetail = AuthenticUserDetails.GetCurrentUserDetails(userIdentity);
+                var result = await _uow.BulkInsertEmployeesWithExcel(file, createdBy, loginDetail?.role);
 
                 return StatusCode((int)result.Code, new
                 {
@@ -535,6 +636,37 @@ namespace HRMSAPI.Controllers
             }
         }
 
+        // ---- server-side employee visibility (19-Oct-2026), see Extension/EmployeeDataAccess.cs ----
+        private string ConnStr => Microsoft.EntityFrameworkCore.RelationalDatabaseFacadeExtensions.GetConnectionString(_context.Database)!;
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(Type, string), System.Reflection.PropertyInfo?> _propCache = new();
+        private static object? Prop(object row, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                var p = _propCache.GetOrAdd((row.GetType(), n), k => k.Item1.GetProperty(k.Item2,
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.IgnoreCase));
+                if (p != null) return p.GetValue(row);
+            }
+            return null;
+        }
+
+        // Keeps only the employees inside the caller's scope (same rules the Employees Master page
+        // used to apply in the browser).
+        private static List<T> InScope<T>(IEnumerable<T> rows, EmployeeDataAccess.Scope scope) where T : class =>
+            scope.All ? rows.ToList()
+                      : rows.Where(r => scope.Allows(Prop(r, "STCode", "StCode"), Prop(r, "DepartmentId"), Prop(r, "DesignationId"))).ToList();
+
+        private async Task<(bool ok, EmployeeDataAccess.Scope? scope)> EmployeesMasterScopeAsync()
+        {
+            var (callerId, role) = EmployeeDataAccess.Caller(User);
+            if (!await EmployeeDataAccess.HasPageAsync(ConnStr, role, EmployeeDataAccess.EmployeesMasterPage)) return (false, null);
+            return (true, await EmployeeDataAccess.ResolveScopeAsync(ConnStr, callerId, role));
+        }
+
+        private ObjectResult NoEmployeeAccess() =>
+            StatusCode(403, new { Status = false, Message = "You do not have access to employee records." });
+
         [HttpGet("employeesbymanager")]
         public async Task<ActionResult<(List<GetEmployeeDetailsResultNew> Employees, long TotalCount, int CurrentPageNumber)>> GetEmployeeDetailsByManagerId(
             [FromQuery] long managerId,
@@ -552,10 +684,26 @@ namespace HRMSAPI.Controllers
                     return BadRequest("Page number and page size must be greater than 0.");
                 }
 
+                // A manager may always list their own team; anyone else's team needs the
+                // Employees Master page and is limited to the caller's scope.
+                var (callerId, _) = EmployeeDataAccess.Caller(User);
+                EmployeeDataAccess.Scope? scope = null;
+                if (managerId != callerId)
+                {
+                    var (ok, s) = await EmployeesMasterScopeAsync();
+                    if (!ok) return NoEmployeeAccess();
+                    scope = s;
+                }
+
                 var (employees, totalCount, currentPageNumber) = await _uow.GetEmployeeDetailsByManagerIdAsync(managerId, pageNumber, pageSize, searchTerm);
                 _logger.LogInformation("GetEmployeeDetailsByManagerId completed for manager ID: {ManagerId}. TotalCount: {TotalCount}, CurrentPageNumber: {CurrentPageNumber}",
                     managerId, totalCount, currentPageNumber);
 
+                if (scope != null && !scope.All)
+                {
+                    var visible = InScope(employees, scope);
+                    return Ok(new { Employees = visible, TotalCount = (long)visible.Count, CurrentPageNumber = currentPageNumber });
+                }
                 return Ok(new { Employees = employees, TotalCount = totalCount, CurrentPageNumber = currentPageNumber });
             }
             catch (Exception ex)
@@ -587,8 +735,25 @@ namespace HRMSAPI.Controllers
                     return BadRequest("Invalid mode. Use 'active', 'inactive', 'all', or 'mainview'.");
                 }
 
+                // Employees Master page required; rows limited to the caller's scope (server-side).
+                var (pageOk, scope) = await EmployeesMasterScopeAsync();
+                if (!pageOk) return NoEmployeeAccess();
+
                 var (employees, totalCount, currentPageNumber, activeCount, inactiveCount, abscondCnt, locCountt) = await _uow.EmployeeListWithCards_Test(managerId,pageNumber, pageSize, searchTerm, mode );
                 _logger.LogInformation("Employee list with cards (test version) fetched successfully. TotalCount: {TotalCount}, CurrentPageNumber: {CurrentPageNumber}, ActiveCount: {ActiveCount}, InactiveCount: {InactiveCount}", totalCount, currentPageNumber, activeCount, inactiveCount);
+
+                if (scope != null && !scope.All)
+                {
+                    var visible = InScope(employees, scope);
+                    long act = visible.LongCount(e => e.IsActive), total = visible.Count;
+                    return Ok(new
+                    {
+                        Employees = visible,
+                        TotalCount = total,
+                        CurrentPageNumber = currentPageNumber,
+                        Cards = new { ActiveCount = act, InactiveCount = total - act, TotalCount = total, abscondCnt = 0L, locCountt = (long)visible.Select(e => e.STCode).Distinct().Count() }
+                    });
+                }
 
                 return Ok(new
                 {
@@ -632,8 +797,26 @@ namespace HRMSAPI.Controllers
                     return BadRequest("Invalid mode. Use 'active', 'inactive', or 'all'.");
                 }
 
+                // Employees Master page required; rows limited to the caller's scope (server-side).
+                var (pageOk, scope) = await EmployeesMasterScopeAsync();
+                if (!pageOk) return NoEmployeeAccess();
+
                 var (employees, totalCount, currentPageNumber, activeCount, inactiveCount, abscondCnt, locCountt) = await _uow.EmployeeListWithCards(pageNumber, pageSize, searchTerm, mode);
                 _logger.LogInformation("Employee list with cards fetched successfully. TotalCount: {TotalCount}, CurrentPageNumber: {CurrentPageNumber}, ActiveCount: {ActiveCount}, InactiveCount: {InactiveCount}", totalCount, currentPageNumber, activeCount, inactiveCount);
+
+                if (scope != null && !scope.All)
+                {
+                    var visible = InScope(employees, scope);
+                    long total = visible.Count;
+                    long act = visible.LongCount(e => Prop(e, "IsActive") is bool b && b);
+                    return Ok(new
+                    {
+                        Employees = visible,
+                        TotalCount = total,
+                        CurrentPageNumber = currentPageNumber,
+                        Cards = new { ActiveCount = act, InactiveCount = total - act, TotalCount = total, abscondCnt = 0L, locCountt = (long)visible.Select(e => Prop(e, "STCode", "StCode")?.ToString()).Distinct().Count() }
+                    });
+                }
 
                 return Ok(new
                 {
@@ -670,8 +853,17 @@ namespace HRMSAPI.Controllers
                     return BadRequest("Authentication Fails");
                 }
 
+                var (pageOk, scope) = await EmployeesMasterScopeAsync();
+                if (!pageOk) return NoEmployeeAccess();
+
                 var (employees, totalCount, currentPageNumber) = await _uow.EmployeeList(pageNumber, pageSize, searchTerm);
                 _logger.LogInformation("Employee list fetched successfully. TotalCount: {TotalCount}, CurrentPageNumber: {CurrentPageNumber}", totalCount, currentPageNumber);
+
+                if (scope != null && !scope.All)
+                {
+                    var visible = InScope(employees, scope);
+                    return Ok(new { Employees = visible, TotalCount = (long)visible.Count, CurrentPageNumber = currentPageNumber });
+                }
 
                 return Ok(new
                 {

@@ -131,7 +131,7 @@ namespace HRMSAPI.Controllers
             return Ok(result);
         }
 
-        [HttpPost("GetActiveEmployeesByLocation")]
+        [HttpPost("GetActiveEmployeesByLocation"), Authorize]   // 19-Oct-2026: was anonymous (any store's staff list)
         public async Task<IActionResult> GetActiveEmployeesByLocation([FromForm] string stcode)
         {
             var result = await _locationService.GetActiveEmployeesByLocationAsync(stcode);

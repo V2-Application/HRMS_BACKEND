@@ -10,7 +10,7 @@ BEGIN
         LOC CD      = tblLocation.STCode
         LOC NM      = tblLocation.LocationName
         LOC TYPE    = name-based (HO new / Old HO / Central / DC(DW01,DH24) / Hub / Store)
-        LOC STATUS  = 'Active' if tblLocation.IsActive=1 else 'UPC'
+        LOC STATUS  = 'Active' if tblLocation.IsActive=1 else 'Inactive'
         ACT EMP.    = ALL active employees (tblEmployee.IsActive=1) mapped to that location
         ACT ATTEND. = active employees who ACTUALLY ATTENDED on @AsOfDate (punched / present-type
                       status: Present, GF, Manual Present, MIS, Half/Quarter Day Absent)
@@ -55,7 +55,7 @@ BEGIN
             WHEN UPPER(LTRIM(RTRIM(l.LocationName))) LIKE '%DC%' OR UPPER(LTRIM(RTRIM(l.LocationName))) LIKE '%HUB%' THEN 'Hub'
             ELSE 'Store'
         END            AS [LOC TYPE],
-        CASE WHEN l.IsActive = 1 THEN 'Active' ELSE 'UPC' END AS [LOC STATUS],
+        CASE WHEN l.IsActive = 1 THEN 'Active' ELSE 'Inactive' END AS [LOC STATUS],
         ISNULL(ae.ActEmp, 0)        AS [ACT EMP.],
         ISNULL(att.AttendCnt, 0)    AS [ACT ATTEND.],
         ISNULL(ae.ActEmp, 0) - ISNULL(att.AttendCnt, 0) AS [DIFF.],

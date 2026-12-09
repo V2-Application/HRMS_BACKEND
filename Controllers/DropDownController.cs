@@ -14,11 +14,15 @@ namespace HRMSAPI.Controllers
     {
         private readonly IDropDownService _service;
         private readonly ILogger<DropDownController> _logger;
+        // Used only by GetRoleMaster, which reads the V2 Parivar role list straight
+        // from dbo.tblRole rather than going through a service.
+        private readonly HRMSContext _context;
 
-        public DropDownController(IDropDownService service, ILogger<DropDownController> logger)
+        public DropDownController(IDropDownService service, ILogger<DropDownController> logger, HRMSContext context)
         {
             _service = service;
             _logger = logger;
+            _context = context;
         }
 
         [HttpGet("GetDesignation")]
@@ -380,6 +384,58 @@ namespace HRMSAPI.Controllers
                 });
             }
         }
+        /// <summary>
+        /// Active HR roles (dbo.tblRoleMaster) for the Role dropdown on the employee
+        /// profile and the candidate page. Lives here rather than on
+        /// RoleMasterController because that controller is gated on the Role Master
+        /// page, which only IT Superadmin holds - HR still has to be able to PICK a
+        /// role even though only IT Superadmin can maintain the list.
+        ///
+        /// Not the portal/RBAC roles: those come from /api/Auth/Roles.
+        /// </summary>
+        /// <summary>
+        /// Feed for the "Role" dropdown on the employee profile and the candidate
+        /// page: the HR-maintained job-role list from dbo.tblRoleMaster, managed on
+        /// Masters -> Role Master.
+        ///
+        /// NOT the V2 Parivar portal roles (dbo.tblRole). Those are the live RBAC
+        /// assignment and are managed under Settings -> Role Assignment; this field
+        /// records a job role and grants no access.
+        ///
+        /// Active roles only, so a role HR has retired stops being offered without
+        /// disturbing the employees already holding it.
+        /// </summary>
+        [HttpGet("GetRoleMaster")]
+        public async Task<IActionResult> GetRoleMaster()
+        {
+            try
+            {
+                var roles = await _context.tblRoleMasters
+                    .AsNoTracking()
+                    .Where(r => r.IsActive == true)
+                    .OrderBy(r => r.RoleName)
+                    .Select(r => new { RoleId = r.RoleMasterId, RoleName = r.RoleName })
+                    .ToListAsync();
+
+                return Ok(new
+                {
+                    Status = true,
+                    Message = "Role list retrieved successfully",
+                    Data = roles
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error fetching roles");
+                return StatusCode(StatusCodes.Status500InternalServerError, new
+                {
+                    Status = false,
+                    Message = "An error occurred",
+                    Error = ex.Message
+                });
+            }
+        }
+
         [HttpGet("GetLocationDesignationPolicyCategory")]
         public async Task<IActionResult> GetLocationDesignationPolicyCategory()
         {

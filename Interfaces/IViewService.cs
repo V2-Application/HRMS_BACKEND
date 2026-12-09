@@ -22,5 +22,6 @@ namespace HRMSAPI.Interfaces
         Task<FetchAndResponse> GetNetPaybleListAsync(string ecode = null, bool asExcel = false, int? page = null, int? pageSize = null);
         Task<FetchAndResponse> GetSalaryFormatAsync(string ecode = null, bool asExcel = false, int page = 1, int pageSize = 20);
         Task<FetchAndResponse> GetPaybleDaysAsync(string ecode = null, bool asExcel = false, int? page = null, int? pageSize = null);
+        Task<byte[]> ExportConsolidateSalaryToExcelAsync(string salaryMonth = null);
     }
 } 

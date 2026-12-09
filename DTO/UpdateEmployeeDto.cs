@@ -1,4 +1,4 @@
-﻿using HRMSAPI.Data;
+using HRMSAPI.Data;
 using HRMSAPI.Models.Candidate;
 
 namespace HRMSAPI.DTO
@@ -126,6 +126,14 @@ namespace HRMSAPI.DTO
 
         public bool? DifferentlyAbled { get; set; }
         public int? ShiftID { get; set; }
+
+        /// <summary>
+        /// HR job role (dbo.tblRoleMaster) chosen in the "Role" field.
+        /// Optional and RECORD-ONLY -- the actual
+        /// portal/RBAC assignment in tblEmployeeRole is not affected by this.
+        /// </summary>
+        public int? RoleMasterId { get; set; }
+
         public string? Source { get; set; }
         public string? ReferenceEmployee { get; set; }
         public string? PreferredLocation { get; set; }

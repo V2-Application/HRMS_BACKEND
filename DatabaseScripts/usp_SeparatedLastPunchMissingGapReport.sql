@@ -1,4 +1,4 @@
-CREATE OR ALTER PROCEDURE dbo.usp_SeparatedLastPunchMissingGapReport
+﻿CREATE OR ALTER PROCEDURE dbo.usp_SeparatedLastPunchMissingGapReport
     @AsOfDate DATE = NULL    -- kept for signature compatibility (not used)
 AS
 BEGIN
@@ -59,7 +59,16 @@ BEGIN
     WHERE e.IsActive = 0                              -- separated (from Employee Master)
       AND lp.LastPunchDt IS NULL                      -- last punch date missing (the gap)
       AND NOT EXISTS (SELECT 1 FROM dbo.tblLocation lx WITH (NOLOCK) WHERE lx.STCode = e.ECode)
+      AND EXISTS (                                -- F&F PENDING ONLY.
+            -- Single source of truth: dbo.fn_FnFPendingEmployees mirrors the FNF
+            -- screen's Pending branch. It replaced a local copy that treated
+            -- 'Transfered' as still pending, which showed 10,328 already-settled
+            -- employees in this report. See DatabaseScripts/fn_FnFPendingEmployees.sql.
+            SELECT 1 FROM dbo.fn_FnFPendingEmployees(ISNULL(@AsOfDate, CAST(GETDATE() AS date))) f
+            WHERE f.EmployeeId = e.EmployeeId
+          )
     ORDER BY [SEPERATION DATE] DESC, l.STCode, e.ECode;
 
     SET NOCOUNT OFF;
 END;
+

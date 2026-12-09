@@ -1,4 +1,4 @@
-CREATE OR ALTER PROCEDURE dbo.usp_SeparatedResignationMissingGapReport
+﻿CREATE OR ALTER PROCEDURE dbo.usp_SeparatedResignationMissingGapReport
     @AsOfDate DATE = NULL    -- kept for signature compatibility (not used)
 AS
 BEGIN
@@ -47,6 +47,14 @@ BEGIN
     LEFT JOIN sep sp ON sp.EmployeeId = e.EmployeeId AND sp.rn = 1
     LEFT JOIN dbo.tblResignationType trt WITH (NOLOCK) ON trt.ResignationTypeId = sp.ResignationTypeId
     WHERE e.IsActive = 0                              -- separated (from the master)
+      AND EXISTS (                                -- F&F PENDING ONLY.
+            -- Single source of truth: dbo.fn_FnFPendingEmployees mirrors the FNF
+            -- screen's Pending branch. It replaced a local copy that treated
+            -- 'Transfered' as still pending, which showed 10,328 already-settled
+            -- employees in this report. See DatabaseScripts/fn_FnFPendingEmployees.sql.
+            SELECT 1 FROM dbo.fn_FnFPendingEmployees(ISNULL(@AsOfDate, CAST(GETDATE() AS date))) f
+            WHERE f.EmployeeId = e.EmployeeId
+          )
       -- RESIGNATION MISSING: no non-revoked separation that carries a resignation date
       AND NOT EXISTS (
             SELECT 1 FROM dbo.tblEmployeeSepration s2 WITH (NOLOCK)
@@ -59,3 +67,4 @@ BEGIN
 
     SET NOCOUNT OFF;
 END;
+

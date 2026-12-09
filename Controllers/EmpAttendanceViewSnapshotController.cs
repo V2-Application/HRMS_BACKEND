@@ -23,7 +23,7 @@ namespace HRMSAPI.Controllers
         }
 
         [HttpGet("get-snapshots"), RequirePageAccess("/payroll-summary")]
-        public async Task<IActionResult> GetSnapshots([FromQuery] string month = null, [FromQuery] int? status = null, [FromQuery] string ecode = null, [FromQuery] string batch = null)
+        public async Task<IActionResult> GetSnapshots([FromQuery] string month = null, [FromQuery] int? status = null, [FromQuery] string ecode = null, [FromQuery] string batch = null, [FromQuery] int? page = null, [FromQuery] int? pageSize = null, [FromQuery] string search = null)
         {
             // Validate month format if provided
             if (!string.IsNullOrWhiteSpace(month) && !Regex.IsMatch(month, @"^[A-Z][a-z]{2}-\d{2}$", RegexOptions.IgnoreCase))
@@ -36,12 +36,27 @@ namespace HRMSAPI.Controllers
             }
 
             // Call the service
-            var result = await _service.GetEmpAttendanceViewSnapshotsAsync(month, status, ecode, batch);
+            var result = await _service.GetEmpAttendanceViewSnapshotsAsync(month, status, ecode, batch, page, pageSize, search);
 
             if (result.Status)
                 return Ok(result);
 
             return StatusCode(500, result);
+        }
+
+        // Downloads the LOC-WISE EMP-WISE SALARY REPORT in the 148-column PAYROLL FORMAT,
+        // one row per employee using the latest run for the month. New report — does not
+        // affect the existing All/Latest exports.
+        [HttpGet("payroll-format-export"), RequirePageAccess("/payroll-summary")]
+        public async Task<IActionResult> PayrollFormatExport([FromQuery] string month = null, [FromQuery] int? status = null)
+        {
+            if (!string.IsNullOrWhiteSpace(month) && !Regex.IsMatch(month, @"^[A-Z][a-z]{2}-\d{2}$", RegexOptions.IgnoreCase))
+            {
+                return BadRequest(new FetchAndResponse() { Status = false, Message = "Month format must be 'MMM-YY' (e.g., Jul-25)" });
+            }
+
+            var (bytes, fileName) = await _service.ExportPayrollFormatAsync(month, status);
+            return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", fileName);
         }
 
         [HttpPost("salary-process-to-given-to-bank-or-paid-by-cash"), Authorize, RequirePageAccess("/given-to-bank")]

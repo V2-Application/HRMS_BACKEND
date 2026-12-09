@@ -78,6 +78,11 @@ namespace HRMSAPI.Extensions
                     };
                 });
 
+            // NOC Review: AI check queue + background worker (see Controllers/NocReviewController.cs)
+            services.AddSingleton<HRMSAPI.Services.NocReview.NocReviewAi>();
+            services.AddSingleton<HRMSAPI.Services.NocReview.NocReviewQueue>();
+            services.AddHostedService<HRMSAPI.Services.NocReview.NocReviewWorker>();
+
             // Service Registrations
             services.AddScoped<IAuthService, AuthService>();
             services.AddScoped<ICandidateService, CandidateService>();
@@ -86,16 +91,24 @@ namespace HRMSAPI.Extensions
             services.AddScoped<IEmployeeService, EmployeeService>();
             services.AddScoped<IEmployeeServiceNew, EmployeeServiceNew>();
             services.AddScoped<IMedicalCardService, MedicalCardService>();
+            services.AddScoped<IApplicantResumeService, ApplicantResumeService>();
             services.AddScoped<IDropDownService, DropDownService>();
             services.AddScoped<IDepartmentService, DepartmentService>();
             services.AddScoped<IDesignationService, DesignationService>();
             services.AddScoped<ISubDepartmentService, SubDepartmentService>();
-            services.AddHostedService<Backgroundservices>();
-            services.AddHostedService<ScheduledShiftApplicationService>();
+            // These jobs write on a timer (TRUNCATE TempEmployeePunches / TempEmpAttendance,
+            // scheduled shift application). Gated so they stay off when pointed at prod.
+            if (configuration.GetValue("BackgroundJobs:Enabled", true))
+            {
+                services.AddHostedService<Backgroundservices>();
+                services.AddHostedService<ScheduledShiftApplicationService>();
+                services.AddHostedService<EmployeeMovementApplyService>();   // approved movements -> Employee Master on their effective date
+            }
             services.AddHttpContextAccessor();
             services.Configure<EmailSettings>(configuration.GetSection("EmailSettings"));
             services.AddScoped<IEmailService, EmailService>();
             services.AddScoped<IEmpAttendanceService, EmpAttendanceService>();
+            services.AddScoped<IStoreAttendanceService, StoreAttendanceService>();
             services.AddScoped<IStoreService, StoreService>();
             services.AddHttpClient();
             services.AddSingleton<FaceValidator>();
@@ -117,6 +130,7 @@ namespace HRMSAPI.Extensions
             services.AddScoped<IViewService, ViewsService>();
             services.AddScoped<ILocationService, LocationService>();
             services.AddScoped<IBgtSeatMasterService, BgtSeatMasterService>();
+            services.AddScoped<IPolicyMasterService, PolicyMasterService>();
             services.AddScoped<IBgtSeatAssignmentService, BgtSeatAssignmentService>();
             services.AddScoped<IUploaderService, UploaderService>();
             services.AddScoped<IAssignLocationService, AssignLocationService>();
@@ -133,6 +147,7 @@ namespace HRMSAPI.Extensions
             services.AddScoped<IEmployeeRoleService, EmployeeRoleService>();
             services.AddScoped<IJDService, JDService>();
             services.AddScoped<IShiftMasterService, ShiftMasterService>();
+            services.AddScoped<IRoleMasterService, RoleMasterService>();
             services.AddScoped<IFnfService, FnfService>();
             services.AddScoped<IGeoService, GeoService>();
             services.AddScoped<IIncentiveService, IncentiveService>();

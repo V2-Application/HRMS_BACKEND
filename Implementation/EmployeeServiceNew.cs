@@ -1,4 +1,4 @@
-﻿using ClosedXML.Excel;
+using ClosedXML.Excel;
 using DocumentFormat.OpenXml.Bibliography;
 using DocumentFormat.OpenXml.Office2016.Drawing.ChartDrawing;
 using DocumentFormat.OpenXml.Office2016.Drawing.Charts;
@@ -21,6 +21,7 @@ using Roomsy.DTOS.GenericsResponses;
 using System;
 using System.Data;
 using System.Net;
+using System.Globalization;
 using System.Net.Mail;
 using System.Reflection;
 using GetEmployeeDetailsResult = HRMSAPI.DTO.GetEmployeeDetailsResultNew;
@@ -41,6 +42,44 @@ namespace HRMSAPI.Implementation
             _logger = logger;
             _httpContextAccessor = httpContextAccessor;
         }
+
+        /// <summary>
+        /// Resolves the caller's client/device IP for audit (Employee Change Log).
+        /// Honors X-Forwarded-For (first hop) when behind a proxy, else the socket remote IP.
+        /// </summary>
+        private string GetClientIp()
+        {
+            try
+            {
+                var ctx = _httpContextAccessor?.HttpContext;
+                if (ctx == null) return null;
+
+                // Behind IIS ARR / any reverse proxy the real client IP is in these headers.
+                var fwd = ctx.Request?.Headers["X-Forwarded-For"].ToString();
+                if (!string.IsNullOrWhiteSpace(fwd))
+                    return NormalizeIp(fwd.Split(',')[0].Trim());
+
+                var real = ctx.Request?.Headers["X-Real-IP"].ToString();
+                if (!string.IsNullOrWhiteSpace(real))
+                    return NormalizeIp(real.Trim());
+
+                var ip = ctx.Connection?.RemoteIpAddress;
+                if (ip != null && ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+                return NormalizeIp(ip?.ToString());
+            }
+            catch { return null; }
+        }
+
+        // Present loopback / IPv4-mapped addresses in a familiar full form.
+        private static string NormalizeIp(string ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return ip;
+            ip = ip.Trim();
+            if (ip == "::1") return "127.0.0.1";                       // IPv6 loopback -> IPv4 loopback
+            if (ip.StartsWith("::ffff:")) return ip.Substring(7);      // IPv4-mapped IPv6 -> plain IPv4
+            return ip;
+        }
+
         public async Task<(List<GetEmployeeDetailsResult> Employees, long TotalCount, int CurrentPageNumber)> EmployeeList(int pageNumber, int pageSize, string searchTerm = "")
         {
             try
@@ -155,6 +194,38 @@ namespace HRMSAPI.Implementation
                 map[$"{sdept}|{sparent}|{slvl}|{snm.ToLowerInvariant()}"] = (sid, snm);
             }
             return map;
+        }
+
+        // Reads a date out of an uploaded sheet. A real Excel date cell is taken as-is; text is
+        // read day-first, because the sample sheet shows dates as DD-MM-YYYY and a plain
+        // DateTime.TryParse under a US culture would silently turn 05-08-2026 into 8 May.
+        // Returns false for blank or unreadable cells; the caller reports those to the user.
+        private static bool TryReadSheetDate(IXLCell cell, out DateTime value)
+        {
+            value = default;
+            if (cell == null) return false;
+
+            if (cell.DataType == XLDataType.DateTime && cell.TryGetValue(out DateTime cellDate))
+            {
+                value = cellDate;
+                return true;
+            }
+
+            var raw = cell.GetValue<string>()?.Trim();
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+
+            string[] dayFirstFormats =
+            {
+                "dd-MM-yyyy", "d-M-yyyy", "dd/MM/yyyy", "d/M/yyyy", "dd.MM.yyyy", "d.M.yyyy",
+                "yyyy-MM-dd", "yyyy/MM/dd",
+                "dd-MMM-yyyy", "d-MMM-yyyy", "dd MMM yyyy", "d MMM yyyy"
+            };
+            if (DateTime.TryParseExact(raw, dayFirstFormats, CultureInfo.InvariantCulture,
+                                       DateTimeStyles.None, out value))
+                return true;
+
+            // Last resort for anything with a time component or a spelled-out month.
+            return DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.None, out value);
         }
 
         // Resolves a sub-department name chain (sub1 -> sub2 -> sub3) under a department to ids.
@@ -524,23 +595,32 @@ namespace HRMSAPI.Implementation
                     candidate.IsUANRegistered = employeeEntity.IsUANRegistered ?? false;
                     candidate.PreferredLocation = employeeEntity.PreferredLocation ?? "";
                     candidate.AoCode = employeeEntity.AOCode ?? "";
+                    // Only resolve a manager who is still active. A separated/inactive
+                    // manager must present as unassigned so the Reporting Manager field
+                    // comes back blank and HR is prompted to reassign. The stored
+                    // ReportHeadEcode is left untouched for history.
                     var reportingHeadId = _context.tblEmployees
-                   .Where(e => e.Ecode == employeeEntity.ReportHeadEcode)
+                   .Where(e => e.Ecode == employeeEntity.ReportHeadEcode
+                               && e.IsActive == true
+                               && e.IsDeleted != true
+                               && e.DateOfLeft == null)
                    .Select(a => (int?)a.EmployeeId)
                     .FirstOrDefault();
                     candidate.reportingHeadId = reportingHeadId ?? 0; // or null if reportingHeadId is nullable
-                    var reportingheadname = _context.tblEmployees
+                    var reportingheadname = reportingHeadId == null ? null : _context.tblEmployees
                                           .Where(e => e.EmployeeId == reportingHeadId)
                                           .Select(a => a.FirstName ?? a.FULL_NAME)
                                           .FirstOrDefault();
                     candidate.reportingHeadName = reportingheadname ?? string.Empty;
-                    var reportingheadecode = _context.tblEmployees
+                    var reportingheadecode = reportingHeadId == null ? null : _context.tblEmployees
                                           .Where(e => e.EmployeeId == reportingHeadId)
                                           .Select(a =>a.Ecode)
                                           .FirstOrDefault();
                     candidate.reportinHeadEcode = reportingheadecode ?? "";
                     candidate.isActive = employeeEntity.IsActive ?? false;
-                    candidate.LastWorkingDay = _context.tblEmployeeSeprations
+                    // Active employee -> no Last Working Day (an old separation / exit date from
+                    // before a reactivation must not show in the Employee Master).
+                    candidate.LastWorkingDay = employeeEntity.IsActive == true ? null : _context.tblEmployeeSeprations
                                                 .Where(a => a.EmployeeId == Id && a.IsApprovedByHR==true && a.IsApprovedByManager==true)
                                                 .Select(a => (DateTime?)a.LastDay)
                                                 .FirstOrDefault() ?? _context.tblEmployees
@@ -556,6 +636,10 @@ namespace HRMSAPI.Implementation
                     candidate.differentlyAbledRemarks = candidateEntity?.DifferentlyAbledRemarks ?? "";
                     candidate.skillType = candidateEntity?.SkillType ?? "";
                     candidate.ShiftID = employeeEntity?.ShiftID ?? candidateEntity?.ShiftID ?? 0;
+                    // V2 Parivar role: the employee's own value wins; falls back to
+                    // whatever was picked while they were still a candidate. Null stays
+                    // null so the optional dropdown shows empty.
+                    candidate.RoleMasterId = employeeEntity?.RoleMasterId ?? candidateEntity?.RoleMasterId;
 
                     var idToPass = employeeEntity.CandidateId>0 ?employeeEntity.CandidateId:employeeEntity.EmployeeId;
                     var familyData = await _context.tblFamilies.AsNoTracking()
@@ -667,9 +751,14 @@ namespace HRMSAPI.Implementation
             }
         }
             
-        public async Task<ExecuteAndReponse> UpdateEmployee(CandidateUpdate details, CandidateDocs files,string updatedBy)
+        public async Task<ExecuteAndReponse> UpdateEmployee(CandidateUpdate details, CandidateDocs files,string updatedBy, string callerRole = null)
         {
             try {
+                // Employee master edits are stored UPPERCASE to match the bulk-uppercased data.
+                // See UpperCaseNormalizer: passwords, document paths and the *Json list payloads
+                // are deliberately excluded (uppercasing them breaks logins / links / binding).
+                HRMSAPI.Utility.UpperCaseNormalizer.Apply(details);
+
                 var rreportHeadEcode = _context.tblEmployees
                                     .Where(a => a.EmployeeId == details.reportingHeadId)
                                     .Select(r => r.Ecode)
@@ -790,6 +879,7 @@ namespace HRMSAPI.Implementation
                         DifferentlyAbledReason = details.differentlyAbledReason ?? "",
                         DifferentlyAbledRemarks = details.differentlyAbledRemarks ?? "",
                         ShiftID = details.ShiftID ?? 1,
+                        RoleMasterId = details.RoleMasterId,
                         Source = details.Source ?? "",
                         ReferenceEmployee = details.ReferenceEmployee ?? "",
                         title = details.title ?? "",
@@ -845,6 +935,16 @@ namespace HRMSAPI.Implementation
                 //}
 
                 ////var candidateData = await GetOneRecordWithTrackingAsync<Data.Candidate>(row => row.Id == employee.CandidateInfo.Cid);
+
+                // Emp. Code is not editable for anyone (01-Dec-2026): attendance / salary are keyed
+                // by ecode. A request that tries to change it is refused.
+                {
+                    string oldCode = (employeeData.Ecode ?? "").Trim();
+                    string newCode = (employee.candidateInfo.empCode ?? "").Trim();
+                    if (oldCode.Length > 0 && !string.Equals(oldCode, newCode, StringComparison.OrdinalIgnoreCase))
+                        return BuildExecuteErrorResponse("Emp. Code cannot be changed.", HttpStatusCode.BadRequest);
+                }
+
                 employeeData.PreferredLocation = employee.candidateInfo.PreferredLocation ?? "";
                 employeeData.fingerprintRegistered = employee.candidateInfo.fingerprintRegistered;
                 employeeData.TITLE = employee.candidateInfo.title ?? "";
@@ -917,9 +1017,11 @@ namespace HRMSAPI.Implementation
                 employeeData.WEEKLY_OFF = employee.candidateInfo.weeklyOff ?? "";
                 employeeData.POSITION_HELD_IN_PREVIOUS_COMPANY = employee.candidateInfo.positionHeldInPreviousCompany ?? "";
 
-                // Audit fields
+                // Audit fields - keep UpdatedBy and LastUpdatedBy in sync (same editor identity).
                 employeeData.UpdatedBy = updatedBy;
+                employeeData.LastUpdatedBy = updatedBy;
                 employeeData.UpdatedOn = DateTime.UtcNow;
+                employeeData.UpdatedIp = GetClientIp();   // system/device IP for the Employee Change Log
 
                 // Newly added fields
                 employeeData.BasicSalary = Convert.ToDecimal(employee.candidateInfo.basicSalary);
@@ -931,10 +1033,23 @@ namespace HRMSAPI.Implementation
                 employeeData.monthlyGrossCTC = employee.candidateInfo.monthlyGrossCtc;
                 employeeData.annuallyNetCTC = employee.candidateInfo.annuallyNetCtc;
                 employeeData.PFApplicable = employee.candidateInfo.pfApplicable;
-                employeeData.BonusApplicable = employee.candidateInfo.bonusApplicable;
+                // Normalize to a canonical bucket so stray inputs (e.g. boolean "true"/"false"
+                // from some form paths) never get stored raw. Valid values: Ctc / Stat / No.
+                // A raw "true"/"yes"/"1" means bonus applicable -> Ctc bucket (matches the uploader).
+                employeeData.BonusApplicable = (employee.candidateInfo.bonusApplicable?.Trim().ToLowerInvariant()) switch
+                {
+                    "ctc" or "yes" or "true" or "1" => "Ctc",
+                    "stat" => "Stat",
+                    _ => "No",
+                };
                 employeeData.ESICApplicable = employee.candidateInfo.esicApplicable;
                 employeeData.ReportHeadEcode = employee.candidateInfo.reportHeadEcode;
                 employeeData.ShiftID = employee.candidateInfo.ShiftID ?? 1;
+                // V2 Parivar role: optional, so no fallback - a cleared dropdown clears
+                // the stored value rather than silently keeping the old one. Only IT
+                // Superadmin may change it; for anyone else the stored value is left
+                // exactly as it was, so a normal profile save cannot wipe it.
+                employeeData.RoleMasterId = employee.candidateInfo.RoleMasterId;
                 employeeData.IsUANRegistered = employee.candidateInfo.isUanRegistered ?? false;
                 employeeData.AOCode = employee.candidateInfo.AoCode ?? "";
 
@@ -1219,7 +1334,8 @@ namespace HRMSAPI.Implementation
                 return BuildExecuteErrorResponse(ex.Message,HttpStatusCode.BadRequest);
             }
         }
-        public async Task<ExecuteAndReponse> UpdateEmployeeWithExcel(IFormFile file, string updatedBy)
+
+        public async Task<ExecuteAndReponse> UpdateEmployeeWithExcel(IFormFile file, string updatedBy, string callerRole = null)
         {
             try
             {
@@ -1262,14 +1378,66 @@ namespace HRMSAPI.Implementation
                     };
                     // Sub-department columns are OPTIONAL and appended after the base columns.
                     string[] subDeptHeaders = new[] { "Sub-Department 1", "Sub-Department 2", "Sub-Department 3" };
+                    // "Last Working Day" is OPTIONAL too and always sits in the LAST column, so an
+                    // existing file (with or without sub-departments) keeps uploading unchanged.
+                    const string lastWorkingDayHeader = "Last Working Day";
+                    // "Role" is OPTIONAL too and must be the very LAST column, so every
+                    // existing file (with or without sub-departments / Last Working Day)
+                    // keeps uploading unchanged. It sets tblEmployee.RoleMasterId
+                    // from the HR Role Master list. No base header is called "Role", so matching on
+                    // the exact name cannot collide with an existing column.
+                    //
+                    // RECORD-ONLY: it does not grant access. tblEmployeeRole is never
+                    // written here, so an upload cannot escalate anyone's privileges.
+                    // Settable by IT Superadmin only.
+                    const string hrRoleHeader = "Role";
                     var headerRow = worksheet.Row(1);
                     int cellCount = headerRow.CellsUsed().Count();
-                    bool hasSubDept = cellCount == expectedHeaders.Length + subDeptHeaders.Length;
-                    if (cellCount != expectedHeaders.Length && !hasSubDept)
+
+                    int hrRoleCol = 0;
+                    foreach (var hc in headerRow.CellsUsed())
                     {
-                        return BuildExecuteErrorResponse($"Column count mismatch: Expected {expectedHeaders.Length} columns (or {expectedHeaders.Length + subDeptHeaders.Length} with sub-departments), found {cellCount}. Please follow the correct format.", HttpStatusCode.BadRequest);
+                        if (string.Equals(hc.GetValue<string>()?.Trim(), hrRoleHeader, StringComparison.OrdinalIgnoreCase))
+                        {
+                            hrRoleCol = hc.Address.ColumnNumber;
+                            break;
+                        }
                     }
-                    for (int i = 0; i < expectedHeaders.Length; i++)
+                    if (hrRoleCol > 0 && hrRoleCol != cellCount)
+                    {
+                        return BuildExecuteErrorResponse(
+                            $"'{hrRoleHeader}' must be the last column (found at column {hrRoleCol} of {cellCount}). Move it to the end and upload again.",
+                            HttpStatusCode.BadRequest);
+                    }
+                    // Everything below counts columns positionally, so hide the extra
+                    // Role column from those checks.
+                    if (hrRoleCol > 0) cellCount--;
+
+                    // "AO Code" is the newest base column and is OPTIONAL, so every sheet
+                    // saved from the previous template (which ends at "IsExtraDayApplicable")
+                    // keeps uploading unchanged. Presence is decided by NAME rather than by
+                    // the column count: counts alone are ambiguous once a trailing column can
+                    // be missing (58 base + LWD and 59 base are both 59 columns), whereas the
+                    // header text at this position is unambiguous.
+                    int aoCodeCol = expectedHeaders.Length;   // 59 - last of the base columns
+                    bool hasAoCode = string.Equals(
+                        headerRow.Cell(aoCodeCol).GetValue<string>()?.Trim(),
+                        expectedHeaders[aoCodeCol - 1], StringComparison.OrdinalIgnoreCase);
+
+                    int baseCols = hasAoCode ? expectedHeaders.Length : expectedHeaders.Length - 1;
+                    int subDeptCols = subDeptHeaders.Length;
+
+                    bool hasSubDept = cellCount == baseCols + subDeptCols || cellCount == baseCols + subDeptCols + 1;
+                    int lastWorkingDayCol =
+                          cellCount == baseCols + 1                 ? baseCols + 1                  // base + LWD
+                        : cellCount == baseCols + subDeptCols + 1   ? baseCols + subDeptCols + 1    // base + sub-dept + LWD
+                        : 0;                                                                        // not supplied
+
+                    if (cellCount != baseCols && !hasSubDept && lastWorkingDayCol == 0)
+                    {
+                        return BuildExecuteErrorResponse($"Column count mismatch: Expected {baseCols} columns, or {baseCols + 1} with '{lastWorkingDayHeader}', or {baseCols + subDeptCols} with sub-departments, or {baseCols + subDeptCols + 1} with both, found {cellCount}. Please follow the correct format.", HttpStatusCode.BadRequest);
+                    }
+                    for (int i = 0; i < baseCols; i++)
                     {
                         var cellValue = headerRow.Cell(i + 1).GetValue<string>().Trim();
                         if (!string.Equals(cellValue, expectedHeaders[i], StringComparison.OrdinalIgnoreCase))
@@ -1281,15 +1449,49 @@ namespace HRMSAPI.Implementation
                     {
                         for (int i = 0; i < subDeptHeaders.Length; i++)
                         {
-                            var cv = headerRow.Cell(expectedHeaders.Length + i + 1).GetValue<string>().Trim();
+                            var cv = headerRow.Cell(baseCols + i + 1).GetValue<string>().Trim();
                             if (!string.Equals(cv, subDeptHeaders[i], StringComparison.OrdinalIgnoreCase))
-                                return BuildExecuteErrorResponse($"Header mismatch at column {expectedHeaders.Length + i + 1}: Expected '{subDeptHeaders[i]}', found '{cv}'", HttpStatusCode.BadRequest);
+                                return BuildExecuteErrorResponse($"Header mismatch at column {baseCols + i + 1}: Expected '{subDeptHeaders[i]}', found '{cv}'", HttpStatusCode.BadRequest);
                         }
+                    }
+                    if (lastWorkingDayCol > 0)
+                    {
+                        var lwdHeader = headerRow.Cell(lastWorkingDayCol).GetValue<string>().Trim();
+                        if (!string.Equals(lwdHeader, lastWorkingDayHeader, StringComparison.OrdinalIgnoreCase))
+                            return BuildExecuteErrorResponse($"Header mismatch at column {lastWorkingDayCol}: Expected '{lastWorkingDayHeader}', found '{lwdHeader}'", HttpStatusCode.BadRequest);
                     }
                     var subDeptMap = hasSubDept ? await LoadSubDeptHierarchyAsync() : null;
                     var subDeptErrors = new List<string>();
+                    var dateErrors = new List<string>();
+
+                    // V2 Parivar role lookup by name, loaded once from dbo.tblRole.
+                    // Unknown names are reported per row; the rest of the row still saves.
+                    Dictionary<string, int> hrRoleByName = null;
+                    var hrRoleErrors = new List<string>();
+                    if (hrRoleCol > 0)
+                    {
+                        hrRoleByName = await _context.tblRoleMasters
+                            .AsNoTracking()
+                            .ToDictionaryAsync(r => r.RoleName.Trim(), r => r.RoleMasterId, StringComparer.OrdinalIgnoreCase);
+                    }
                     int excelRowNo = 1; // header is row 1; first data row = 2
                     var rows = worksheet.RowsUsed().Skip(1); // Skip header row
+
+                    // Company (column 37) lookup, loaded once on first use
+                    Dictionary<string, int> companyByKey = null;
+                    var companyNames = await _context.tblCompanies.AsNoTracking().OrderBy(c => c.CompanyId).Select(c => c.CompanyName).ToListAsync();
+                    var companyErrors = new List<string>();
+                    async Task<Dictionary<string, int>> LoadCompanyLookupAsync()
+                    {
+                        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var c in await _context.tblCompanies.AsNoTracking().ToListAsync())
+                        {
+                            if (!string.IsNullOrWhiteSpace(c.CompanyName))
+                                map[System.Text.RegularExpressions.Regex.Replace(c.CompanyName.Trim(), @"\s+", " ").ToUpperInvariant()] = c.CompanyId;
+                            map[c.CompanyId.ToString()] = c.CompanyId;   // the id also works
+                        }
+                        return map;
+                    }
 
                     // Duplicate ECODE check
                     var ecodeList = rows
@@ -1373,9 +1575,16 @@ namespace HRMSAPI.Implementation
                         if (DateTime.TryParse(row.Cell(14).GetValue<string>(), out DateTime dob))
                             employee.DOB = dob;
 
-                        // Column 15: Date of Joining
-                        if (DateTime.TryParse(row.Cell(15).GetValue<string>(), out DateTime joiningDate))
-                            employee.DOJ = joiningDate;
+                        // Column 15: Date of Joining. Blank leaves the existing value alone;
+                        // an unreadable value is reported rather than silently skipped.
+                        var dojRaw = row.Cell(15).GetValue<string>();
+                        if (!string.IsNullOrWhiteSpace(dojRaw))
+                        {
+                            if (TryReadSheetDate(row.Cell(15), out DateTime joiningDate))
+                                employee.DOJ = joiningDate;
+                            else
+                                dateErrors.Add($"Row {excelRowNo} ({empCode}): '{dojRaw}' is not a valid Date of Joining");
+                        }
 
                         // Column 16: Basic Salary
                         if (decimal.TryParse(row.Cell(16).GetValue<string>(), out decimal basicSalary))
@@ -1482,13 +1691,18 @@ namespace HRMSAPI.Implementation
                         var esicNo = row.Cell(36).GetValue<string>();
                         if (!string.IsNullOrWhiteSpace(esicNo)) employee.ESICNO = esicNo;
 
-                        // Column 37: Company
-                        var companyName = row.Cell(37).GetValue<string>();
+                        // Column 37: Company (company group: V2R / V2S / PT / CT / Aquatica / V2 Pathshala).
+                        // Matched by name ignoring case / extra spaces, or by CompanyId; an unknown value is
+                        // reported (the rest of the row still saves) instead of being skipped silently.
+                        var companyName = row.Cell(37).GetValue<string>()?.Trim();
                         if (!string.IsNullOrWhiteSpace(companyName))
                         {
-                            var company = await _context.tblCompanies.FirstOrDefaultAsync(c => c.CompanyName == companyName);
-                            if (company != null)
-                                employee.CompanyId = company.CompanyId;
+                            companyByKey ??= await LoadCompanyLookupAsync();
+                            var key = System.Text.RegularExpressions.Regex.Replace(companyName, @"\s+", " ").ToUpperInvariant();
+                            if (companyByKey.TryGetValue(key, out var companyId))
+                                employee.CompanyId = companyId;
+                            else
+                                companyErrors.Add($"Row {excelRowNo} ({empCode}): Company '{companyName}' not found (use one of: {string.Join(", ", companyNames)})");
                         }
 
                         // Column 38: Reporting Manager Ecode
@@ -1565,18 +1779,25 @@ namespace HRMSAPI.Implementation
                         var extradaysApplicable = row.Cell(58).GetValue<string>();
                         if (!string.IsNullOrWhiteSpace(extradaysApplicable))
                             employee.IsExtraDayApplicable = extradaysApplicable.Trim().ToLower() == "yes";
-                        var aoCode = row.Cell(59).GetValue<string>();
-                        if (!string.IsNullOrWhiteSpace(aoCode)) employee.AOCode = aoCode;
+                        // Only read when the sheet actually carries the column; on a legacy
+                        // 58-column sheet this position belongs to the next optional block.
+                        if (hasAoCode)
+                        {
+                            var aoCode = row.Cell(aoCodeCol).GetValue<string>();
+                            if (!string.IsNullOrWhiteSpace(aoCode)) employee.AOCode = aoCode;
+                        }
 
-                        // Columns 60-62: Sub-Department 1/2/3 (optional). Resolve names under the
+                        // Sub-Department 1/2/3 (optional), immediately after the base columns.
+                        // Offsets come from baseCols because that shifts by one when the sheet
+                        // predates "AO Code". Resolve names under the
                         // employee's (possibly just-updated) department and set the matching ids.
                         // Blank cells leave the existing value unchanged (consistent with the rest
                         // of the update) — only rows that provide a value are updated.
                         if (hasSubDept && employee.DepartmentId.HasValue)
                         {
-                            var sv1 = row.Cell(60).GetValue<string>();
-                            var sv2 = row.Cell(61).GetValue<string>();
-                            var sv3 = row.Cell(62).GetValue<string>();
+                            var sv1 = row.Cell(baseCols + 1).GetValue<string>();
+                            var sv2 = row.Cell(baseCols + 2).GetValue<string>();
+                            var sv3 = row.Cell(baseCols + 3).GetValue<string>();
                             if (!string.IsNullOrWhiteSpace(sv1) || !string.IsNullOrWhiteSpace(sv2) || !string.IsNullOrWhiteSpace(sv3))
                             {
                                 var (sd1, sd2, sd3) = ResolveSubDeptChain(
@@ -1588,26 +1809,96 @@ namespace HRMSAPI.Implementation
                             }
                         }
 
-                        // Update audit fields
+                        // Last column (optional): Last Working Day -> tblEmployee.DateOfLeft.
+                        // Blank leaves the existing value alone, like every other column here.
+                        // Setting it records the date only; it does not deactivate the employee or
+                        // create a separation record — those stay with the separation flow.
+                        if (lastWorkingDayCol > 0)
+                        {
+                            var lwdRaw = row.Cell(lastWorkingDayCol).GetValue<string>();
+                            if (!string.IsNullOrWhiteSpace(lwdRaw))
+                            {
+                                if (TryReadSheetDate(row.Cell(lastWorkingDayCol), out DateTime lastWorkingDay))
+                                {
+                                    // CK_tblEmployee_DateOfLeft requires DateOfLeft >= DOJ. Catch it
+                                    // here so one bad row is reported instead of failing the whole
+                                    // batch on SaveChanges. DOJ may have just been set above.
+                                    if (employee.DOJ.HasValue && lastWorkingDay.Date < employee.DOJ.Value.Date)
+                                        dateErrors.Add($"Row {excelRowNo} ({empCode}): Last Working Day {lastWorkingDay:dd-MM-yyyy} is before the Date of Joining {employee.DOJ.Value:dd-MM-yyyy}");
+                                    else
+                                        employee.DateOfLeft = lastWorkingDay;
+                                }
+                                else
+                                    dateErrors.Add($"Row {excelRowNo} ({empCode}): '{lwdRaw}' is not a valid Last Working Day");
+                            }
+                        }
+
+                        // Optional last column: Role (dbo.tblRole). Blank leaves
+                        // the employee's current value alone, so a sheet that does not care
+                        // about roles can still be uploaded with the column present.
+                        if (hrRoleCol > 0)
+                        {
+                            var hrRoleRaw = row.Cell(hrRoleCol).GetValue<string>()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(hrRoleRaw))
+                            {
+                                if (hrRoleByName != null && hrRoleByName.TryGetValue(hrRoleRaw, out var v2RoleId))
+                                    employee.RoleMasterId = v2RoleId;
+                                else
+                                    hrRoleErrors.Add($"Row {excelRowNo} ({empCode}): Role '{hrRoleRaw}' does not exist in Role Master");
+                            }
+                        }
+
+                        // Whatever case the sheet was typed in (mixed, lower, title), the employee
+                        // master is stored UPPERCASE. Applied to the whole entity rather than to
+                        // each of the ~60 assignments above, so any column added later is covered
+                        // automatically. Passwords, document paths, FaceData and audit columns are
+                        // skipped inside the normalizer -- see UpperCaseNormalizer for why.
+                        HRMSAPI.Utility.UpperCaseNormalizer.Apply(employee);
+
+                        // Update audit fields - keep UpdatedBy and LastUpdatedBy in sync.
+                        // Set AFTER the uppercasing above so these keep their original casing.
                         employee.UpdatedBy = updatedBy;
+                        employee.LastUpdatedBy = updatedBy;
                         employee.UpdatedOn = DateTime.UtcNow;
+                        employee.UpdatedIp = GetClientIp();   // system/device IP for the Employee Change Log
                     }
 
                     int ra = await _context.SaveChangesAsync();
-                    if (ra < 1) return BuildExecuteErrorResponse("Unable to update data.", HttpStatusCode.BadRequest);
+                    if (ra < 1)
+                        return BuildExecuteErrorResponse(
+                            companyErrors.Count > 0
+                                ? $"Unable to update data. {companyErrors.Count} Company value(s) could not be applied: {string.Join(" | ", companyErrors.Take(20))}"
+                                : "Unable to update data.",
+                            HttpStatusCode.BadRequest);
                     var updMsg = "Employee records updated successfully";
                     if (subDeptErrors.Count > 0)
                         updMsg += $". Note: {subDeptErrors.Count} sub-department value(s) could not be applied: {string.Join(" | ", subDeptErrors.Take(20))}";
+                    if (dateErrors.Count > 0)
+                        updMsg += $". Note: {dateErrors.Count} date value(s) could not be applied: {string.Join(" | ", dateErrors.Take(20))}";
+                    if (hrRoleErrors.Count > 0)
+                        updMsg += $". Note: {hrRoleErrors.Count} Role value(s) could not be applied: {string.Join(" | ", hrRoleErrors.Take(20))}";
+                    if (companyErrors.Count > 0)
+                        updMsg += $". Note: {companyErrors.Count} Company value(s) could not be applied: {string.Join(" | ", companyErrors.Take(20))}";
                     return BuildExecuteSuccessResponse(updMsg);
                 }
             }
             catch (Exception ex)
             {
-                return BuildExecuteErrorResponse($"Error updating employee records: {ex.Message}", HttpStatusCode.BadRequest);
+                // EF's own message is always "An error occurred while saving the entity
+                // changes. See the inner exception for details." — useless on screen. The
+                // actual cause (FK violation, truncation, CHECK constraint) is in the
+                // inner exception, so unwrap the whole chain. BulkInsertEmployeesWithExcel
+                // already does this; the update path used to swallow it.
+                var detail = ex.Message;
+                for (var inner = ex.InnerException; inner != null; inner = inner.InnerException)
+                    detail += " -> " + inner.Message;
+
+                _logger?.LogError(ex, "UpdateEmployeeWithExcel failed: {Detail}", detail);
+                return BuildExecuteErrorResponse($"Error updating employee records: {detail}", HttpStatusCode.BadRequest);
             }
         }
 
-        public async Task<ExecuteAndReponse> BulkInsertEmployeesWithExcel(IFormFile file, string createdBy)
+        public async Task<ExecuteAndReponse> BulkInsertEmployeesWithExcel(IFormFile file, string createdBy, string callerRole = null)
         {
             try
             {
@@ -1644,13 +1935,62 @@ namespace HRMSAPI.Implementation
 
                 // Sub-department columns are OPTIONAL and appended after the base columns.
                 string[] subDeptHeaders = new[] { "Sub-Department 1", "Sub-Department 2", "Sub-Department 3" };
+                // "Last Working Day" is OPTIONAL and always the LAST column (see UpdateEmployeeWithExcel).
+                const string lastWorkingDayHeader = "Last Working Day";
+                // "Role" is OPTIONAL too and must be the very LAST column, so every
+                // existing file (with or without sub-departments / Last Working Day)
+                // keeps uploading unchanged. It sets tblEmployee.RoleMasterId from
+                // the HR Role Master list. No base header is called "Role", so matching on the exact
+                // name cannot collide with an existing column.
+                //
+                // RECORD-ONLY: it does not grant access. The real portal role assigned to
+                // a new employee stays RoleId 3 (Employee) below, exactly as before, so a
+                // bulk sheet cannot hand out SuperAdmin. Settable by IT Superadmin only.
+                const string hrRoleHeader = "Role";
                 var headerRow = worksheet.Row(1);
                 int cellCount = headerRow.CellsUsed().Count();
-                bool hasSubDept = cellCount == expectedHeaders.Length + subDeptHeaders.Length;
-                if (cellCount != expectedHeaders.Length && !hasSubDept)
-                    return BuildExecuteErrorResponse($"Column count mismatch: Expected {expectedHeaders.Length} columns (or {expectedHeaders.Length + subDeptHeaders.Length} with sub-departments), found {cellCount}. Please follow the correct format.", HttpStatusCode.BadRequest);
 
-                for (int i = 0; i < expectedHeaders.Length; i++)
+                int hrRoleCol = 0;
+                foreach (var hc in headerRow.CellsUsed())
+                {
+                    if (string.Equals(hc.GetValue<string>()?.Trim(), hrRoleHeader, StringComparison.OrdinalIgnoreCase))
+                    {
+                        hrRoleCol = hc.Address.ColumnNumber;
+                        break;
+                    }
+                }
+                if (hrRoleCol > 0 && hrRoleCol != cellCount)
+                {
+                    return BuildExecuteErrorResponse(
+                        $"'{hrRoleHeader}' must be the last column (found at column {hrRoleCol} of {cellCount}). Move it to the end and upload again.",
+                        HttpStatusCode.BadRequest);
+                }
+                // Everything below counts columns positionally, so hide the extra
+                // Role column from those checks.
+                if (hrRoleCol > 0) cellCount--;
+
+                // "AO Code" is OPTIONAL here for the same reason as in the update path:
+                // sheets saved from the previous template end at "IsExtraDayApplicable".
+                // Detected by NAME, because counts alone are ambiguous once a trailing base
+                // column can be absent.
+                int aoCodeCol = expectedHeaders.Length;   // 59 - last of the base columns
+                bool hasAoCode = string.Equals(
+                    headerRow.Cell(aoCodeCol).GetValue<string>()?.Trim(),
+                    expectedHeaders[aoCodeCol - 1], StringComparison.OrdinalIgnoreCase);
+
+                int baseCols = hasAoCode ? expectedHeaders.Length : expectedHeaders.Length - 1;
+                int subDeptCols = subDeptHeaders.Length;
+
+                bool hasSubDept = cellCount == baseCols + subDeptCols || cellCount == baseCols + subDeptCols + 1;
+                int lastWorkingDayCol =
+                      cellCount == baseCols + 1                 ? baseCols + 1
+                    : cellCount == baseCols + subDeptCols + 1   ? baseCols + subDeptCols + 1
+                    : 0;
+
+                if (cellCount != baseCols && !hasSubDept && lastWorkingDayCol == 0)
+                    return BuildExecuteErrorResponse($"Column count mismatch: Expected {baseCols} columns, or {baseCols + 1} with '{lastWorkingDayHeader}', or {baseCols + subDeptCols} with sub-departments, or {baseCols + subDeptCols + 1} with both, found {cellCount}. Please follow the correct format.", HttpStatusCode.BadRequest);
+
+                for (int i = 0; i < baseCols; i++)
                 {
                     var cellValue = headerRow.Cell(i + 1).GetValue<string>().Trim();
                     if (!string.Equals(cellValue, expectedHeaders[i], StringComparison.OrdinalIgnoreCase))
@@ -1660,12 +2000,29 @@ namespace HRMSAPI.Implementation
                 {
                     for (int i = 0; i < subDeptHeaders.Length; i++)
                     {
-                        var cv = headerRow.Cell(expectedHeaders.Length + i + 1).GetValue<string>().Trim();
+                        var cv = headerRow.Cell(baseCols + i + 1).GetValue<string>().Trim();
                         if (!string.Equals(cv, subDeptHeaders[i], StringComparison.OrdinalIgnoreCase))
-                            return BuildExecuteErrorResponse($"Header mismatch at column {expectedHeaders.Length + i + 1}: Expected '{subDeptHeaders[i]}', found '{cv}'", HttpStatusCode.BadRequest);
+                            return BuildExecuteErrorResponse($"Header mismatch at column {baseCols + i + 1}: Expected '{subDeptHeaders[i]}', found '{cv}'", HttpStatusCode.BadRequest);
                     }
                 }
+                if (lastWorkingDayCol > 0)
+                {
+                    var lwdHeader = headerRow.Cell(lastWorkingDayCol).GetValue<string>().Trim();
+                    if (!string.Equals(lwdHeader, lastWorkingDayHeader, StringComparison.OrdinalIgnoreCase))
+                        return BuildExecuteErrorResponse($"Header mismatch at column {lastWorkingDayCol}: Expected '{lastWorkingDayHeader}', found '{lwdHeader}'", HttpStatusCode.BadRequest);
+                }
                 var subDeptMap = hasSubDept ? await LoadSubDeptHierarchyAsync() : null;
+
+                // V2 Parivar role lookup by name, loaded once from dbo.tblRole.
+                // Unknown names are reported per row; the rest of the row still inserts.
+                Dictionary<string, int> hrRoleByName = null;
+                var hrRoleErrors = new List<string>();
+                if (hrRoleCol > 0)
+                {
+                    hrRoleByName = await _context.tblRoleMasters
+                        .AsNoTracking()
+                        .ToDictionaryAsync(r => r.RoleName.Trim(), r => r.RoleMasterId, StringComparer.OrdinalIgnoreCase);
+                }
 
                 var rows = worksheet.RowsUsed().Skip(1).ToList();
                 if (!rows.Any())
@@ -1793,7 +2150,8 @@ namespace HRMSAPI.Implementation
                             A_C_NO = Truncate(row.Cell(46).GetValue<string>()?.Trim(), 30),
                             BANK_IFSC_CODE = Truncate(row.Cell(47).GetValue<string>()?.Trim(), 15),
                             REFERENCE = Truncate(row.Cell(49).GetValue<string>()?.Trim(), 255),
-                            AOCode = Truncate(row.Cell(59).GetValue<string>()?.Trim(), 255),
+                            // Blank on a legacy sheet that stops before the "AO Code" column.
+                            AOCode = hasAoCode ? Truncate(row.Cell(aoCodeCol).GetValue<string>()?.Trim(), 255) : null,
                             CompanyId = company.CompanyId,
                             PasswordHash = hashedPassword,
                             Password = defaultPassword,
@@ -1807,10 +2165,20 @@ namespace HRMSAPI.Implementation
                         // Date fields
                         if (DateTime.TryParse(row.Cell(14).GetValue<string>(), out DateTime dob))
                             emp.DOB = dob;
-                        if (DateTime.TryParse(row.Cell(15).GetValue<string>(), out DateTime doj))
+                        // Column 15: Date of Joining. Defaults to today when blank, as before, but a
+                        // value that is present and unreadable is reported instead of silently
+                        // becoming today's date.
+                        var dojRaw = row.Cell(15).GetValue<string>();
+                        if (TryReadSheetDate(row.Cell(15), out DateTime doj))
+                        {
                             emp.DOJ = doj;
+                        }
                         else
+                        {
+                            if (!string.IsNullOrWhiteSpace(dojRaw))
+                                errors.Add($"Row {rowNum}: '{dojRaw}' is not a valid Date of Joining - defaulted to today");
                             emp.DOJ = DateTime.Now;
+                        }
 
                         // Decimal fields
                         if (decimal.TryParse(row.Cell(16).GetValue<string>(), out decimal basicSalary)) emp.BasicSalary = basicSalary;
@@ -1879,11 +2247,47 @@ namespace HRMSAPI.Implementation
                         {
                             var (sd1, sd2, sd3) = ResolveSubDeptChain(
                                 subDeptMap, emp.DepartmentId.Value,
-                                row.Cell(60).GetValue<string>(), row.Cell(61).GetValue<string>(), row.Cell(62).GetValue<string>(),
+                                row.Cell(baseCols + 1).GetValue<string>(), row.Cell(baseCols + 2).GetValue<string>(), row.Cell(baseCols + 3).GetValue<string>(),
                                 rowNum, deptName, errors);
                             emp.SubDepartmentId1 = sd1;
                             emp.SubDepartmentId2 = sd2;
                             emp.SubDepartmentId3 = sd3;
+                        }
+
+                        // Last column (optional): Last Working Day -> tblEmployee.DateOfLeft.
+                        // Records the date only; it does not deactivate the employee or create a
+                        // separation record.
+                        if (lastWorkingDayCol > 0)
+                        {
+                            var lwdRaw = row.Cell(lastWorkingDayCol).GetValue<string>();
+                            if (!string.IsNullOrWhiteSpace(lwdRaw))
+                            {
+                                if (TryReadSheetDate(row.Cell(lastWorkingDayCol), out DateTime lastWorkingDay))
+                                {
+                                    // CK_tblEmployee_DateOfLeft requires DateOfLeft >= DOJ.
+                                    if (emp.DOJ.HasValue && lastWorkingDay.Date < emp.DOJ.Value.Date)
+                                        errors.Add($"Row {rowNum}: Last Working Day {lastWorkingDay:dd-MM-yyyy} is before the Date of Joining {emp.DOJ.Value:dd-MM-yyyy}");
+                                    else
+                                        emp.DateOfLeft = lastWorkingDay;
+                                }
+                                else
+                                    errors.Add($"Row {rowNum}: '{lwdRaw}' is not a valid Last Working Day");
+                            }
+                        }
+
+                        // Last column (optional): Role (dbo.tblRole). Blank leaves
+                        // the new employee with no value, exactly as before this column
+                        // existed. An unknown name is reported and the row still inserts.
+                        if (hrRoleCol > 0)
+                        {
+                            var hrRoleRaw = row.Cell(hrRoleCol).GetValue<string>()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(hrRoleRaw))
+                            {
+                                if (hrRoleByName != null && hrRoleByName.TryGetValue(hrRoleRaw, out var v2RoleId))
+                                    emp.RoleMasterId = v2RoleId;
+                                else
+                                    hrRoleErrors.Add($"Row {rowNum}: Role '{hrRoleRaw}' does not exist in Role Master");
+                            }
                         }
 
                         // Active-only enforcement: skip (no ecode/insert) if dept/designation is inactive.
@@ -1893,6 +2297,11 @@ namespace HRMSAPI.Implementation
                             errors.Add($"Row {rowNum}: {rowDeptDesigErr}");
                             continue;
                         }
+
+                        // Store the employee master UPPERCASE regardless of how the sheet was
+                        // typed. Same normalizer as the update-uploader and the web forms, so
+                        // every write path produces consistent casing.
+                        HRMSAPI.Utility.UpperCaseNormalizer.Apply(emp);
 
                         await _context.tblEmployees.AddAsync(emp);
                         await _context.SaveChangesAsync();
@@ -1925,6 +2334,8 @@ namespace HRMSAPI.Implementation
                 var msg = $"{insertedCount} employee(s) created successfully.";
                 if (errors.Any())
                     msg += $" Errors in {errors.Count} row(s): {string.Join("; ", errors)}";
+                if (hrRoleErrors.Count > 0)
+                    msg += $" Note: {hrRoleErrors.Count} Role value(s) could not be applied: {string.Join(" | ", hrRoleErrors.Take(20))}";
 
                 return BuildExecuteSuccessResponse(msg);
             }
@@ -2081,6 +2492,27 @@ namespace HRMSAPI.Implementation
         //    }
         //}
         //nikhil new 19-09-2025
+        // When an employee is reactivated, any open "Absconding" (ResignationTypeId=10) separation must be
+        // revoked so the Employee Master grid / Abscond tab no longer flags them. The grid display keys off
+        // the latest non-revoked separation, so without this the reactivated employee keeps showing "Absconding".
+        private async Task RevokeOpenAbscondingSeparationsAsync(long employeeId, string updatedBy, string remarks)
+        {
+            var openAbscond = await _context.tblEmployeeSeprations
+                .Where(s => s.EmployeeId == employeeId
+                            && s.ResignationTypeId == 10
+                            && (s.IsRevoked == null || s.IsRevoked == false))
+                .ToListAsync();
+
+            foreach (var s in openAbscond)
+            {
+                s.IsRevoked = true;
+                s.LastUpdatedOn = DateTime.UtcNow;
+                s.LastUpdatedBy = string.IsNullOrWhiteSpace(updatedBy) ? "System" : updatedBy;
+                if (string.IsNullOrWhiteSpace(s.ManagerRemarks))
+                    s.ManagerRemarks = string.IsNullOrWhiteSpace(remarks) ? "Auto-revoked on reactivation" : remarks;
+            }
+        }
+
         public async Task<ExecuteAndReponse> UpdateEmployeeStatus(EmployeeStatusUpdateRequest request)
         {
             using (var trans = await _context.Database.BeginTransactionAsync())
@@ -2099,6 +2531,9 @@ namespace HRMSAPI.Implementation
                     emp.IsActive = request.isactive;
                     emp.IsDeleted = !request.isactive;
                     emp.LastUpdatedBy = string.IsNullOrWhiteSpace(request.lastUpdatedBy) ? "System" : request.lastUpdatedBy;
+                    emp.UpdatedBy = emp.LastUpdatedBy;   // keep both audit columns in sync
+                    emp.UpdatedOn = DateTime.UtcNow;
+                    emp.UpdatedIp = GetClientIp();   // system/device IP for the Employee Change Log
                     emp.DeletedOn = DateTime.UtcNow;
                     emp.ActiveInActiveRemarks = request.remarks;
 
@@ -2106,6 +2541,8 @@ namespace HRMSAPI.Implementation
                     if (request.isactive)
                     {
                         emp.DateOfLeft = null;
+                        // Reactivating revokes any open absconding separation so the grid/Abscond tab no longer flags them.
+                        await RevokeOpenAbscondingSeparationsAsync(request.id, request.lastUpdatedBy, request.remarks);
                     }
                     else
                     {
@@ -2468,13 +2905,33 @@ namespace HRMSAPI.Implementation
                     if (emp == null)
                         return BuildExecuteErrorResponse("No Employee Data Found", HttpStatusCode.NotFound);
 
+                    // Optional Date of Leaving from the popup: not before DOJ, not in the future.
+                    DateTime? manualDol = !request.isactive && request.dateOfLeaving.HasValue ? request.dateOfLeaving.Value.Date : null;
+                    if (manualDol.HasValue)
+                    {
+                        if (manualDol.Value > DateTime.Today)
+                            return BuildExecuteErrorResponse("Date of Leaving cannot be in the future.", HttpStatusCode.BadRequest);
+                        if (emp.DOJ.HasValue && manualDol.Value < emp.DOJ.Value.Date)
+                            return BuildExecuteErrorResponse($"Date of Leaving cannot be before the Date of Joining ({emp.DOJ.Value:dd-MMM-yyyy}).", HttpStatusCode.BadRequest);
+                    }
+
                     emp.IsActive = request.isactive;
                     emp.IsDeleted = !request.isactive;
                     emp.LastUpdatedBy = string.IsNullOrWhiteSpace(request.lastUpdatedBy) ? "System" : request.lastUpdatedBy;
+                    emp.UpdatedBy = emp.LastUpdatedBy;   // keep both audit columns in sync
+                    emp.UpdatedOn = DateTime.UtcNow;
                     emp.ActiveInActiveRemarks = request.remarks;
 
-                    if (!request.isactive)
+                    if (!request.isactive && manualDol.HasValue)
                     {
+                        // Date of Leaving filled in the popup -> straight to the employee master
+                        emp.DateOfLeft = manualDol.Value;
+                        emp.DeletedOn = DateTime.UtcNow;
+                        emp.DOL_Reason = request.reasonid;
+                    }
+                    else if (!request.isactive)
+                    {
+                        // Date of Leaving left blank -> existing process (unchanged)
                         var leavingData = _context
      .Database
      .SqlQueryRaw<DateTime?>(
@@ -2497,6 +2954,8 @@ namespace HRMSAPI.Implementation
                         emp.DeletedOn = null;
                         emp.DateOfLeft = null;
                         emp.DOL_Reason = null;
+                        // Reactivating revokes any open absconding separation so the grid/Abscond tab no longer flags them.
+                        await RevokeOpenAbscondingSeparationsAsync(request.id, request.lastUpdatedBy, request.remarks);
                     }
 
                     int ra = await _context.SaveChangesAsync();
@@ -2680,6 +3139,42 @@ namespace HRMSAPI.Implementation
                     $"Already inactive employee(s): {string.Join(",", alreadyInactive.Select(e => e.Ecode))}",
                     HttpStatusCode.BadRequest);
 
+            // Optional per-employee Date of Leaving (sheet column B). Validated up front so a bad
+            // date stops the whole upload instead of inactivating only part of the list.
+            var dolByEcode = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(request.DolByEcodeJson))
+            {
+                Dictionary<string, string>? raw;
+                try
+                {
+                    raw = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(request.DolByEcodeJson);
+                }
+                catch (Exception ex)
+                {
+                    return BuildExecuteErrorResponse($"Invalid DolByEcodeJson: {ex.Message}", HttpStatusCode.BadRequest);
+                }
+                var dolErrors = new List<string>();
+                var empByEcode = employees.Where(e => !string.IsNullOrWhiteSpace(e.Ecode))
+                    .GroupBy(e => e.Ecode.Trim(), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+                foreach (var (ecodeKey, dateText) in raw ?? new())
+                {
+                    if (string.IsNullOrWhiteSpace(dateText)) continue;
+                    if (!DateTime.TryParseExact(dateText.Trim(), "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.None, out var dol))
+                    { dolErrors.Add($"{ecodeKey}: '{dateText}' is not a valid date"); continue; }
+                    if (!empByEcode.TryGetValue(ecodeKey.Trim(), out var target)) continue;   // not in this inactivation
+                    if (dol.Date > DateTime.Today)
+                    { dolErrors.Add($"{ecodeKey}: Date of Leaving {dol:dd-MM-yyyy} is in the future"); continue; }
+                    if (target.DOJ.HasValue && dol.Date < target.DOJ.Value.Date)
+                    { dolErrors.Add($"{ecodeKey}: Date of Leaving {dol:dd-MM-yyyy} is before the Date of Joining {target.DOJ.Value:dd-MM-yyyy}"); continue; }
+                    dolByEcode[ecodeKey.Trim()] = dol.Date;
+                }
+                if (dolErrors.Count > 0)
+                    return BuildExecuteErrorResponse(
+                        $"Nothing was inactivated. Fix the Date of Leaving for {dolErrors.Count} employee(s): {string.Join(" | ", dolErrors.Take(25))}",
+                        HttpStatusCode.BadRequest);
+            }
+
             // Save the single shared attachment once
             string rootPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", "Uploads", "InactiveAttachments");
             if (!Directory.Exists(rootPath))
@@ -2705,10 +3200,20 @@ namespace HRMSAPI.Implementation
                     emp.IsActive = false;
                     emp.IsDeleted = true;
                     emp.LastUpdatedBy = updatedBy;
+                    emp.UpdatedBy = updatedBy;   // keep both audit columns in sync
+                    emp.UpdatedOn = now;
                     emp.ActiveInActiveRemarks = request.Remarks;
                     emp.DeletedOn = now;
                     emp.DOL_Reason = request.reasonid;
 
+                    // Date of Leaving given in the sheet for this Ecode -> straight to the employee master
+                    if (!string.IsNullOrWhiteSpace(emp.Ecode) && dolByEcode.TryGetValue(emp.Ecode.Trim(), out var sheetDol))
+                    {
+                        emp.DateOfLeft = sheetDol;
+                        continue;
+                    }
+
+                    // no date in the sheet -> existing process (unchanged)
                     var leavingData = _context.Database
                         .SqlQueryRaw<DateTime?>(
                             "EXEC dbo.sp_GetEmployeeEffectiveLeavingDate @EmployeeId",
@@ -4960,6 +5465,7 @@ namespace HRMSAPI.Implementation
                         employeeDataOld.ISRELATIVEINCOMPANY = employeeDataNew.ISRELATIVEINCOMPANY;
 
                     employeeDataOld.UpdatedBy = Convert.ToString(updatedBy);
+                    employeeDataOld.LastUpdatedBy = Convert.ToString(updatedBy);
                     employeeDataOld.UpdatedOn = DateTime.Now;
 
                           ra = await _context.SaveChangesAsync();
@@ -5456,6 +5962,192 @@ namespace HRMSAPI.Implementation
             catch (Exception ex)
             {
                 return BuildExecuteErrorResponse(ex.Message, HttpStatusCode.BadRequest);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // NOC attachment for inactive employees
+        //
+        // Stored in the existing dbo.tblEmployeeInActiveFiles, tagged
+        // DocumentType = 'NOC'. Rows written before that column existed are NULL
+        // and mean "Inactivation", so they are never picked up here.
+        //
+        // One CURRENT NOC per employee: uploading a new one soft-deletes the
+        // previous (IsDeleted = 1). Nothing is ever hard-deleted and the old file
+        // is left on disk, so a replacement is fully recoverable.
+        // ---------------------------------------------------------------------
+        private const string NocDocumentType = "NOC";
+
+        public async Task<FetchAndResponse> GetInactiveEmployeeNocAsync(long employeeId)
+        {
+            try
+            {
+                var emp = await _context.tblEmployees.AsNoTracking()
+                    .Where(e => e.EmployeeId == employeeId)
+                    .Select(e => new { e.EmployeeId, e.Ecode, e.IsActive, e.IsDeleted })
+                    .FirstOrDefaultAsync();
+
+                if (emp == null)
+                    return BuildFetchErrorResponse("Employee not found.", HttpStatusCode.NotFound);
+
+                var baseUrl = _configuration["Reports:ResumeBaseUrl"] ?? string.Empty;
+
+                var noc = await _context.tblEmployeeInActiveFiles.AsNoTracking()
+                    .Where(f => f.EmpId == (int)employeeId
+                             && f.DocumentType == NocDocumentType
+                             && (f.IsDeleted == false || f.IsDeleted == null))
+                    .OrderByDescending(f => f.Id)
+                    .Select(f => new
+                    {
+                        f.Id,
+                        f.FilePath,
+                        f.CreatedOn,
+                        f.CreatedBy
+                    })
+                    .FirstOrDefaultAsync();
+
+                return BuildFetchSuccessResponse("Data Fetched Successfully", new
+                {
+                    EmployeeId = emp.EmployeeId,
+                    Ecode = emp.Ecode,
+                    HasNoc = noc != null,
+                    NocId = noc?.Id,
+                    FilePath = noc?.FilePath,
+                    // Absolute link so the UI can open it straight from the file server.
+                    FileUrl = noc == null ? null : baseUrl + noc.FilePath.Replace("\\", "/"),
+                    FileName = noc == null ? null : Path.GetFileName(noc.FilePath),
+                    UploadedOn = noc?.CreatedOn,
+                    UploadedBy = noc?.CreatedBy
+                });
+            }
+            catch (Exception ex)
+            {
+                return BuildFetchErrorResponse(ex.Message, HttpStatusCode.BadRequest);
+            }
+        }
+
+        public async Task<ExecuteAndReponse> UploadInactiveEmployeeNocAsync(long employeeId, IFormFile file, string uploadedBy)
+        {
+            try
+            {
+                if (file == null || file.Length == 0)
+                    return BuildExecuteErrorResponse("No file uploaded.", HttpStatusCode.BadRequest);
+
+                // Keep it to document formats; the NOC is a signed letter, not media.
+                var allowed = new[] { ".pdf", ".jpg", ".jpeg", ".png", ".doc", ".docx" };
+                var ext = Path.GetExtension(file.FileName)?.ToLowerInvariant() ?? string.Empty;
+                if (!allowed.Contains(ext))
+                    return BuildExecuteErrorResponse(
+                        $"Unsupported file type '{ext}'. Allowed: {string.Join(", ", allowed)}.",
+                        HttpStatusCode.BadRequest);
+
+                const long maxBytes = 10L * 1024 * 1024;
+                if (file.Length > maxBytes)
+                    return BuildExecuteErrorResponse("File is larger than 10 MB.", HttpStatusCode.BadRequest);
+
+                var emp = await _context.tblEmployees
+                    .FirstOrDefaultAsync(e => e.EmployeeId == employeeId);
+                if (emp == null)
+                    return BuildExecuteErrorResponse("Employee not found.", HttpStatusCode.NotFound);
+
+                // An NOC belongs to someone who has actually left.
+                if (emp.IsActive == true && emp.IsDeleted != true)
+                    return BuildExecuteErrorResponse(
+                        $"{emp.Ecode} is still active. An NOC can only be uploaded for an inactive employee.",
+                        HttpStatusCode.BadRequest);
+
+                // Same folder and naming convention as the inactivation attachments.
+                var rootPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", "Uploads", "InactiveAttachments");
+                if (!Directory.Exists(rootPath)) Directory.CreateDirectory(rootPath);
+
+                var fileName = $"{DateTime.Now:ddMMyyyyHHmmssfff}_NOC_{emp.Ecode}{ext}";
+                var fullPath = Path.Combine(rootPath, fileName);
+                var relativePath = Path.Combine("Uploads", "InactiveAttachments", fileName);
+
+                using (var stream = new FileStream(fullPath, FileMode.Create))
+                    await file.CopyToAsync(stream);
+
+                var now = DateTime.Now;
+                var by = string.IsNullOrWhiteSpace(uploadedBy) ? "System" : uploadedBy;
+
+                // Retire any existing NOC. Soft delete only - the row and the file
+                // both stay, so a mistaken replacement can be undone.
+                var existing = await _context.tblEmployeeInActiveFiles
+                    .Where(f => f.EmpId == (int)employeeId
+                             && f.DocumentType == NocDocumentType
+                             && (f.IsDeleted == false || f.IsDeleted == null))
+                    .ToListAsync();
+
+                foreach (var old in existing)
+                {
+                    old.IsDeleted = true;
+                    old.IsActive = false;
+                    old.UpdatedBy = by;
+                    old.UpdatedOn = now;
+                }
+
+                await _context.tblEmployeeInActiveFiles.AddAsync(new tblEmployeeInActiveFile
+                {
+                    EmpId = (int)employeeId,
+                    FilePath = relativePath,
+                    DocumentType = NocDocumentType,
+                    IsActive = true,
+                    IsDeleted = false,
+                    CreatedOn = now,
+                    CreatedBy = by
+                });
+
+                // The NOC must also become the document every other screen shows.
+                // FNF's "Resignation Attachment" (sp_FNF_GetFnfDetailsByEcode) reads
+                // EmployeeResignationChecklistResponse.Attachment, a different table
+                // entirely -- so without this the NOC would only ever be visible on the
+                // NOC screen and FNF would keep showing the original file.
+                //
+                // That table has no IsDeleted column, so the previous path is first
+                // copied into tblEmployeeInActiveFiles as a soft-deleted
+                // 'SupersededAttachment' row. Nothing reads those (every reader filters
+                // IsDeleted = 0), but the old value stays recoverable.
+                // EmployeeId on this table is varchar, which is why the proc uses
+                // TRY_CAST. Compared as a string here for the same reason.
+                var empIdText = employeeId.ToString();
+                var checklistRow = await _context.EmployeeResignationChecklistResponses
+                    .Where(r => r.EmployeeId == empIdText && r.Attachment != null)
+                    .OrderByDescending(r => r.LastUpdatedOn ?? r.CreatedOn)
+                    .ThenByDescending(r => r.EmployeeResignationChecklistResponseId)
+                    .FirstOrDefaultAsync();
+
+                var replacedFnfAttachment = false;
+                if (checklistRow != null && checklistRow.Attachment != relativePath)
+                {
+                    await _context.tblEmployeeInActiveFiles.AddAsync(new tblEmployeeInActiveFile
+                    {
+                        EmpId = (int)employeeId,
+                        FilePath = checklistRow.Attachment,
+                        DocumentType = "SupersededAttachment",
+                        IsActive = false,
+                        IsDeleted = true,           // never surfaces; kept only for recovery
+                        CreatedOn = now,
+                        CreatedBy = by
+                    });
+
+                    checklistRow.Attachment = relativePath;
+                    checklistRow.LastUpdatedBy = by;
+                    checklistRow.LastUpdatedOn = now;
+                    replacedFnfAttachment = true;
+                }
+
+                await _context.SaveChangesAsync();
+
+                var msg = existing.Count > 0
+                    ? $"NOC uploaded for {emp.Ecode}. The previous NOC was replaced and kept in history."
+                    : $"NOC uploaded for {emp.Ecode}.";
+                if (replacedFnfAttachment)
+                    msg += " It now also shows as the Resignation Attachment in F&F and the reports.";
+                return BuildExecuteSuccessResponse(msg);
+            }
+            catch (Exception ex)
+            {
+                return BuildExecuteErrorResponse(ex.InnerException?.Message ?? ex.Message, HttpStatusCode.BadRequest);
             }
         }
     }

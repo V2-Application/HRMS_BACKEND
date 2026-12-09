@@ -1,9 +1,11 @@
-﻿using HRMSAPI.DTO;
+﻿using HRMSAPI.Data;
+using HRMSAPI.DTO;
 using HRMSAPI.Extension;
 using HRMSAPI.Interfaces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Roomsy.DTOS.GenericsResponses;
 using System.Net;
 using System.Security.Claims;
@@ -12,16 +14,45 @@ namespace HRMSAPI.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
-    [AllowAnonymous]
+    // A class-level [AllowAnonymous] used to sit here. In ASP.NET Core it overrides
+    // every action's [Authorize], and RequirePageAccessFilter deliberately skips
+    // itself whenever any IAllowAnonymous is in the endpoint metadata -- so every
+    // permission/role WRITE below was callable with no token at all. Verified on
+    // prod 06-Oct-2026: an unauthenticated POST to upsert-rbac-nodes reached the
+    // action body. Removed so each action's own attributes apply as written.
+    // Actions with no attribute (hierarchy, modules-catalog, employee-roles/{id})
+    // are unaffected: there is no global fallback policy, so they stay open.
     public class RBACController : ControllerBase
     {
         private readonly IRBACService _rbacService;
         private readonly IPageAccessService _pageAccessService;
+        private readonly HRMSContext _context;
 
-        public RBACController(IRBACService rbacService, IPageAccessService pageAccessService)
+        // Roles allowed to READ the RBAC change history (09-Oct-2026: IT Superadmin only).
+        private static readonly HashSet<string> ChangeHistoryRoles =
+            new(StringComparer.OrdinalIgnoreCase) { "IT Superadmin" };
+
+        public RBACController(IRBACService rbacService, IPageAccessService pageAccessService, HRMSContext context)
         {
             _rbacService = rbacService;
             _pageAccessService = pageAccessService;
+            _context = context;
+        }
+
+        // The caller's role from the database (same lookup as PageAccessService), not the
+        // JWT's Role claim, so a role change takes effect without waiting for a new token.
+        private async Task<string?> CallerRoleAsync()
+        {
+            if (User.Identity is not ClaimsIdentity identity) return null;
+            var claims = AuthenticUserDetails.GetCurrentUserDetails(identity);
+            if (!long.TryParse(claims?.EmployeeId, out var empId)) return null;
+
+            return await (
+                from er in _context.tblEmployeeRoles.AsNoTracking()
+                join r in _context.tblRoles.AsNoTracking() on er.RoleId equals r.RoleId
+                where er.EmployeeId == empId
+                select r.RoleName
+            ).FirstOrDefaultAsync();
         }
 
         /// <summary>
@@ -112,7 +143,20 @@ namespace HRMSAPI.Controllers
 
             try
             {
-                var result = await _rbacService.UpsertRbacNodes(rolePermissions);
+                // Who, and from where -- recorded in tblRBACChangeHistory.
+                long? actorEmployeeId = null;
+                if (User.Identity is ClaimsIdentity identity)
+                {
+                    var claims = AuthenticUserDetails.GetCurrentUserDetails(identity);
+                    if (long.TryParse(claims?.EmployeeId, out var empId)) actorEmployeeId = empId;
+                }
+                // Same source AuthController uses for LoginHistories, so the IP here
+                // lines up with the login session. (X-Forwarded-For is deliberately not
+                // trusted: with no proxy in front, any client can write it.)
+                var ip = HttpContext.Connection.RemoteIpAddress?.ToString();
+
+                var result = await _rbacService.UpsertRbacNodes(
+                    rolePermissions, actorEmployeeId, ip, Request.Headers.UserAgent.ToString());
 
                 // Send back appropriate HTTP status code based on ExecuteAndReponse.Code
                 return StatusCode((int)result.Code, new { 
@@ -130,6 +174,34 @@ namespace HRMSAPI.Controllers
                 });
             }
         }
+
+		/// <summary>
+		/// GET api/RBAC/change-history -- who changed which permission, old -> new,
+		/// with employee id, ecode, IP and date/time. Newest first.
+		/// IT Superadmin ONLY: checked by role here, because the page gate alone would
+		/// also let in Master / SuperAdmin (they bypass every page check) and any role
+		/// given the RBAC Panel.
+		/// </summary>
+		[HttpGet("change-history"), Authorize]
+		public async Task<ActionResult<FetchAndResponse>> GetChangeHistory(
+			[FromQuery] int? roleId = null,
+			[FromQuery] DateTime? fromDate = null,
+			[FromQuery] DateTime? toDate = null,
+			[FromQuery] string? changedBy = null,
+			[FromQuery] int top = 500)
+		{
+			var role = await CallerRoleAsync();
+			if (role == null || !ChangeHistoryRoles.Contains(role.Trim()))
+				return StatusCode(StatusCodes.Status403Forbidden, new FetchAndResponse
+				{
+					Status = false,
+					Message = "RBAC change history is available to IT Superadmin only.",
+					Code = HttpStatusCode.Forbidden
+				});
+
+			var result = await _rbacService.GetRbacChangeHistoryAsync(roleId, fromDate, toDate, changedBy, top);
+			return StatusCode((int)result.Code, result);
+		}
 
 		[HttpGet("modules-catalog")]
 		public async Task<ActionResult<FetchAndResponse>> GetModulesForUpsert()
@@ -227,9 +299,19 @@ namespace HRMSAPI.Controllers
 			return StatusCode((int)result.Code, result);
 		}
 
-		[HttpGet("employee-roles/{employeeId:long}")]
+		[HttpGet("employee-roles/{employeeId:long}"), Authorize]   // 19-Oct-2026: was anonymous
 		public async Task<ActionResult<FetchAndResponse>> GetEmployeeRoles(long employeeId)
 		{
+			// Own roles, or an admin role / the Employee Role page.
+			var (callerId, callerRole) = EmployeeDataAccess.Caller(User);
+			if (employeeId != callerId && !EmployeeDataAccess.IsAdmin(callerRole))
+				return StatusCode((int)HttpStatusCode.Forbidden, new FetchAndResponse
+				{
+					Status = false,
+					Message = "You can only view your own roles.",
+					Code = HttpStatusCode.Forbidden
+				});
+
 			if (employeeId <= 0)
 			{
 				return BadRequest(new FetchAndResponse

@@ -127,7 +127,11 @@ public class ShiftMapService : IShiftMapService
             try
             {
                 using var command = connection.CreateCommand();
-                command.CommandText = "dbo.usp_AssignEmployeeShift";
+                // _new_1: closes EVERY open-ended history row, not just ones starting
+                // earlier. The old proc's "AND h.EffectiveFrom < @EffectiveFrom" meant a
+                // BACKDATED assignment closed nothing, leaving two open rows that both
+                // read "Current" and claimed the same dates with different timings.
+                command.CommandText = "dbo.usp_AssignEmployeeShift_new_1";
                 command.CommandType = CommandType.StoredProcedure;
                 command.Parameters.Add(new SqlParameter("@EmployeeId", row.EmployeeId));
                 command.Parameters.Add(new SqlParameter("@ShiftId", row.ShiftId));
@@ -447,7 +451,9 @@ public class ShiftMapService : IShiftMapService
             await connection.OpenAsync();
 
             using var command = connection.CreateCommand();
-            command.CommandText = "dbo.usp_AssignEmployeeShift";
+            // _new_1: see LoadEmployeeShift above - closes every open-ended history row
+            // so a backdated assignment cannot leave two rows reading "Current".
+            command.CommandText = "dbo.usp_AssignEmployeeShift_new_1";
             command.CommandType = CommandType.StoredProcedure;
 
             // Add parameters
@@ -514,7 +520,11 @@ public class ShiftMapService : IShiftMapService
             try
             {
                 using var command = connection.CreateCommand();
-                command.CommandText = "dbo.usp_AssignEmployeeShift";
+                // _new_1: closes EVERY open-ended history row, not just ones starting
+                // earlier. The old proc's "AND h.EffectiveFrom < @EffectiveFrom" meant a
+                // BACKDATED assignment closed nothing, leaving two open rows that both
+                // read "Current" and claimed the same dates with different timings.
+                command.CommandText = "dbo.usp_AssignEmployeeShift_new_1";
                 command.CommandType = CommandType.StoredProcedure;
                 command.Parameters.Add(new SqlParameter("@EmployeeId", emp.EmployeeId));
                 command.Parameters.Add(new SqlParameter("@ShiftId", request.ShiftId));

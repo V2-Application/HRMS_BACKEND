@@ -28,7 +28,7 @@ namespace HRMSAPI.Implementation
             _logger = logger;
         }
 
-        public async Task<FetchAndResponse> UploadBgtSeatMasterExcelAsync(IFormFile file)
+        public async Task<FetchAndResponse> UploadBgtSeatMasterExcelAsync(IFormFile file, string? uploadedBy = null)
 {
     var expectedHeaders = new[] { "LOC CODE", "DEPARTMENT", "DESIGNATION", "SALARY BGT", "ORG CHART", "REPORTING MANAGER DESG", "ACTIVE", "SUB DEPARTMENT 1", "SUB DEPARTMENT 2", "SUB DEPARTMENT 3" };
     if (file == null || file.Length == 0)
@@ -235,6 +235,9 @@ namespace HRMSAPI.Implementation
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = "dbo.sp_BGTSeatMaster_InsertOnly_FromXml";
                     cmd.CommandType = CommandType.StoredProcedure;
+                    // Bulk XML-shred insert of a full seat-master upload can exceed the 30s
+                    // default SqlCommand timeout on large files -> "Execution Timeout Expired".
+                    cmd.CommandTimeout = 600; // 10 minutes
 
                     cmd.Parameters.Add(new SqlParameter("@RowsXml", SqlDbType.Xml)
                     {
@@ -275,6 +278,10 @@ namespace HRMSAPI.Implementation
                             "BGTSEATMaster upload rejected:\n" + string.Join("\n", rowErrors),
                             HttpStatusCode.BadRequest);
 
+                    // capture WHO uploaded
+                    await WriteBgtDeleteAuditAsync(conn, null, "UPLOAD", uploadedBy,
+                        null, $"Uploaded {created.Count} seat(s)");
+
                     return BuildFetchSuccessResponse("BGTSEATMaster uploaded successfully", created);
                 }
                 catch (Exception ex)
@@ -301,6 +308,11 @@ namespace HRMSAPI.Implementation
                     return BuildFetchSuccessResponse("Fetched all BGTSEATMaster records successfully", data);
                 }
 
+                // Exclude rows where the Ecode is actually the store code (Ecode == STCode) from the export.
+                var exportData = data
+                    .Where(r => !string.Equals((r.Ecode ?? "").Trim(), (r.STCode ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
                 using var workbook = new ClosedXML.Excel.XLWorkbook();
                 var worksheet = workbook.Worksheets.Add("BGTSeatMaster");
 
@@ -324,9 +336,9 @@ namespace HRMSAPI.Implementation
                 worksheet.Cell(1, 17).Value = "ActualReportingDesig";
                 worksheet.Cell(1, 18).Value = "ACTIVE";
 
-                for (int i = 0; i < data.Count; i++)
+                for (int i = 0; i < exportData.Count; i++)
                 {
-                    var r = data[i];
+                    var r = exportData[i];
                     worksheet.Cell(i + 2, 1).Value = r.STCode;
                     worksheet.Cell(i + 2, 2).Value = r.DepartmentId;
                     worksheet.Cell(i + 2, 3).Value = r.DepartmentName;
@@ -365,7 +377,32 @@ namespace HRMSAPI.Implementation
                 return BuildFetchErrorResponse(ex.Message,HttpStatusCode.BadRequest);
             }
         }
-		public async Task<ExecuteAndReponse> DeleteSeatsBySeriesAsync(string locCode, int deptSno, int desgSno, int deleteCount)
+		// Writes an audit row capturing WHO deleted BGT seat master rows (ecode), when, and details.
+		// Best-effort: never let an audit failure break the delete.
+		private static async Task WriteBgtDeleteAuditAsync(System.Data.Common.DbConnection conn, System.Data.Common.DbTransaction tx,
+			string changeType, string deletedBy, string primaryKey, string details)
+		{
+			try
+			{
+				using var cmd = conn.CreateCommand();
+				if (tx != null) cmd.Transaction = tx;
+				// @by is the numeric EmployeeId from the JWT (or 'System'); resolve it to the Ecode for ChangedBy.
+				cmd.CommandText = @"
+DECLARE @ecode nvarchar(200) = @by;
+IF ISNUMERIC(@by) = 1
+    SELECT @ecode = ISNULL((SELECT TOP 1 Ecode FROM dbo.tblEmployee WHERE EmployeeId = TRY_CONVERT(bigint, @by)), @by);
+INSERT INTO dbo.AuditLog (TableName, PrimaryKeyValue, ColumnName, OldValue, NewValue, ChangedBy, ChangedDate, ChangeType)
+VALUES ('BGTSEATMaster', @pk, NULL, @by, @details, @ecode, GETDATE(), @ct);";
+				cmd.Parameters.Add(new SqlParameter("@pk", SqlDbType.VarChar, -1) { Value = (object)primaryKey ?? DBNull.Value });
+				cmd.Parameters.Add(new SqlParameter("@details", SqlDbType.VarChar, -1) { Value = (object)details ?? DBNull.Value });
+				cmd.Parameters.Add(new SqlParameter("@by", SqlDbType.NVarChar, 200) { Value = string.IsNullOrWhiteSpace(deletedBy) ? "System" : deletedBy });
+				cmd.Parameters.Add(new SqlParameter("@ct", SqlDbType.VarChar, 50) { Value = changeType });
+				await cmd.ExecuteNonQueryAsync();
+			}
+			catch { /* auditing must not break the delete */ }
+		}
+
+		public async Task<ExecuteAndReponse> DeleteSeatsBySeriesAsync(string locCode, int deptSno, int desgSno, int deleteCount, string? deletedBy = null)
 		{
 			if (string.IsNullOrWhiteSpace(locCode))
 				return BuildExecuteErrorResponse("LOC_CODE is required", HttpStatusCode.BadRequest);
@@ -392,6 +429,8 @@ namespace HRMSAPI.Implementation
 					cmd.Parameters.Add(p4);
 
 					await cmd.ExecuteNonQueryAsync();
+					await WriteBgtDeleteAuditAsync(conn, null, "DELETE_BY_SERIES", deletedBy,
+						$"{locCode}/{deptSno}/{desgSno}", $"DeleteCount={deleteCount}");
 					return BuildExecuteSuccessResponse($"Deleted {deleteCount} seat(s) for {locCode}/{deptSno}/{desgSno} successfully");
 				}
 				catch (SqlException ex)
@@ -413,7 +452,7 @@ namespace HRMSAPI.Implementation
 
 		// Precise delete of specific seat entries (single row or bulk) by
 		// LOC_CODE + DEPT_SNO + DESG_SNO + SEAT_MASTER_NO. Runs in one transaction.
-		public async Task<ExecuteAndReponse> DeleteSeatsAsync(List<BgtSeatDeleteItem> items)
+		public async Task<ExecuteAndReponse> DeleteSeatsAsync(List<BgtSeatDeleteItem> items, string? deletedBy = null)
 		{
 			var toDelete = (items ?? new List<BgtSeatDeleteItem>())
 				.Where(i => i != null && !string.IsNullOrWhiteSpace(i.StCode) && !string.IsNullOrWhiteSpace(i.SeatNo))
@@ -444,6 +483,9 @@ namespace HRMSAPI.Implementation
 						cmd.Parameters.Add(new SqlParameter("@seat", SqlDbType.VarChar, 50) { Value = it.SeatNo });
 						total += await cmd.ExecuteNonQueryAsync();
 					}
+					await WriteBgtDeleteAuditAsync(conn, tx, "DELETE_SEATS", deletedBy,
+						string.Join(", ", toDelete.Select(x => $"{x.StCode}/{x.DeptSno}/{x.DesgSno}/{x.SeatNo}")),
+						$"Deleted {total} seat entr{(total == 1 ? "y" : "ies")}");
 					tx.Commit();
 					return BuildExecuteSuccessResponse($"Deleted {total} seat entr{(total == 1 ? "y" : "ies")} successfully.");
 				}
@@ -456,6 +498,330 @@ namespace HRMSAPI.Implementation
 				{
 					tx.Rollback();
 					return BuildExecuteErrorResponse($"Error deleting seats: {ex.Message}", HttpStatusCode.InternalServerError);
+				}
+				finally
+				{
+					if (conn.State == ConnectionState.Open)
+						await conn.CloseAsync();
+				}
+			}
+		}
+
+		// Delete ALL budget seats for one or more stores (LOC_CODE). Backs up the affected rows to a
+		// timestamped table first (BGTSEATMaster is non-temporal, so a delete is otherwise
+		// unrecoverable), then deletes. Backup + delete run in one transaction (atomic).
+		public async Task<ExecuteAndReponse> DeleteSeatsByStoreAsync(List<string> locCodes, string? deletedBy = null)
+		{
+			var codes = (locCodes ?? new List<string>())
+				.Where(s => !string.IsNullOrWhiteSpace(s))
+				.Select(s => s.Trim())
+				.Distinct(StringComparer.OrdinalIgnoreCase)
+				.ToList();
+			if (codes.Count == 0)
+				return BuildExecuteErrorResponse("At least one store (LOC_CODE) is required.", HttpStatusCode.BadRequest);
+
+			var bak = $"BGTSEATMaster_DelBak_{DateTime.Now:yyyyMMdd_HHmmss}_Stores{codes.Count}";
+			var paramNames = codes.Select((c, i) => "@p" + i).ToList();
+			var inClause = string.Join(",", paramNames);
+			void AddCodes(SqlCommand cmd)
+			{
+				for (int i = 0; i < codes.Count; i++)
+					cmd.Parameters.Add(new SqlParameter(paramNames[i], SqlDbType.VarChar, 50) { Value = codes[i] });
+			}
+
+			using (var conn = _context.Database.GetDbConnection())
+			{
+				await conn.OpenAsync();
+				using var tx = conn.BeginTransaction();
+				try
+				{
+					int cnt;
+					using (var c0 = (SqlCommand)conn.CreateCommand())
+					{
+						c0.Transaction = (SqlTransaction)tx;
+						c0.CommandText = $"SELECT COUNT(*) FROM dbo.BGTSEATMaster WHERE LOC_CODE IN ({inClause})";
+						AddCodes(c0);
+						cnt = Convert.ToInt32(await c0.ExecuteScalarAsync());
+					}
+					if (cnt == 0)
+					{
+						tx.Rollback();
+						return BuildExecuteErrorResponse($"No budget seats found for the selected store(s): {string.Join(", ", codes)}.", HttpStatusCode.NotFound);
+					}
+
+					using (var cb = (SqlCommand)conn.CreateCommand())
+					{
+						cb.Transaction = (SqlTransaction)tx;
+						cb.CommandText = $"SELECT * INTO dbo.[{bak}] FROM dbo.BGTSEATMaster WHERE LOC_CODE IN ({inClause})";
+						AddCodes(cb);
+						await cb.ExecuteNonQueryAsync();
+					}
+
+					int del;
+					using (var cd = (SqlCommand)conn.CreateCommand())
+					{
+						cd.Transaction = (SqlTransaction)tx;
+						cd.CommandText = $"DELETE FROM dbo.BGTSEATMaster WHERE LOC_CODE IN ({inClause})";
+						AddCodes(cd);
+						del = await cd.ExecuteNonQueryAsync();
+					}
+
+					await WriteBgtDeleteAuditAsync(conn, tx, "DELETE_BY_STORE", deletedBy,
+						string.Join(", ", codes), $"Deleted {del} row(s). Backup={bak}");
+
+					tx.Commit();
+					return BuildExecuteSuccessResponse($"Deleted {del} budget seat(s) across {codes.Count} store(s): {string.Join(", ", codes)}. Backup saved as dbo.{bak}.");
+				}
+				catch (SqlException ex)
+				{
+					try { tx.Rollback(); } catch { }
+					return BuildExecuteErrorResponse(ex.Message, HttpStatusCode.BadRequest);
+				}
+				catch (Exception ex)
+				{
+					try { tx.Rollback(); } catch { }
+					return BuildExecuteErrorResponse($"Error deleting seats for selected store(s): {ex.Message}", HttpStatusCode.InternalServerError);
+				}
+				finally
+				{
+					if (conn.State == ConnectionState.Open)
+						await conn.CloseAsync();
+				}
+			}
+		}
+
+		// Shared shape for the department delete: builds "DEPT_SNO IN (...)" and, when stores were
+		// picked, "AND LOC_CODE IN (...)". No stores picked = pan-India for those departments.
+		// Returns the WHERE body (without the WHERE keyword) plus a parameter binder.
+		private static (string where, Action<SqlCommand> bind, List<int> depts, List<string> codes)
+			BuildDeptDeleteFilter(List<int> deptSnos, List<string> locCodes)
+		{
+			var depts = (deptSnos ?? new List<int>()).Where(d => d > 0).Distinct().ToList();
+			var codes = (locCodes ?? new List<string>())
+				.Where(s => !string.IsNullOrWhiteSpace(s))
+				.Select(s => s.Trim())
+				.Distinct(StringComparer.OrdinalIgnoreCase)
+				.ToList();
+
+			var deptParams = depts.Select((_, i) => "@d" + i).ToList();
+			var where = $"DEPT_SNO IN ({string.Join(",", deptParams)})";
+
+			var codeParams = codes.Select((_, i) => "@s" + i).ToList();
+			if (codes.Count > 0)
+				where += $" AND LOC_CODE IN ({string.Join(",", codeParams)})";
+
+			void Bind(SqlCommand cmd)
+			{
+				for (int i = 0; i < depts.Count; i++)
+					cmd.Parameters.Add(new SqlParameter(deptParams[i], SqlDbType.Int) { Value = depts[i] });
+				for (int i = 0; i < codes.Count; i++)
+					cmd.Parameters.Add(new SqlParameter(codeParams[i], SqlDbType.VarChar, 50) { Value = codes[i] });
+			}
+
+			return (where, Bind, depts, codes);
+		}
+
+		// Counts what a department delete would remove, broken down per department, WITHOUT
+		// touching anything. The UI calls this first so the confirmation shows a real number.
+		public async Task<FetchAndResponse> PreviewDeleteSeatsByDepartmentAsync(List<int> deptSnos, List<string> locCodes)
+		{
+			var (where, bind, depts, codes) = BuildDeptDeleteFilter(deptSnos, locCodes);
+			if (depts.Count == 0)
+				return BuildFetchErrorResponse("At least one department is required.", HttpStatusCode.BadRequest);
+
+			var preview = new BgtSeatDeleteByDeptPreview
+			{
+				PanIndia = codes.Count == 0,
+				StoreCount = codes.Count
+			};
+
+			using (var conn = _context.Database.GetDbConnection())
+			{
+				await conn.OpenAsync();
+				try
+				{
+					using var cmd = (SqlCommand)conn.CreateCommand();
+					cmd.CommandText = $@"
+SELECT  b.DEPT_SNO,
+        MAX(ISNULL(d.DepartmentName, '')) AS DepartmentName,
+        COUNT(*)                          AS Rows,
+        COUNT(DISTINCT b.LOC_CODE)        AS Stores
+FROM    dbo.BGTSEATMaster b WITH (NOLOCK)
+LEFT JOIN dbo.tblDepartment d WITH (NOLOCK) ON d.DepartmentId = b.DEPT_SNO
+WHERE   {where}
+GROUP BY b.DEPT_SNO
+ORDER BY MAX(ISNULL(d.DepartmentName, ''))";
+					bind(cmd);
+
+					using var rdr = await cmd.ExecuteReaderAsync();
+					while (await rdr.ReadAsync())
+					{
+						var line = new BgtSeatDeleteByDeptPreviewLine
+						{
+							DeptSno = rdr.GetInt32(0),
+							DepartmentName = rdr.GetString(1),
+							Rows = rdr.GetInt32(2),
+							Stores = rdr.GetInt32(3)
+						};
+						preview.Lines.Add(line);
+						preview.TotalRows += line.Rows;
+					}
+				}
+				catch (Exception ex)
+				{
+					return BuildFetchErrorResponse($"Error previewing department delete: {ex.Message}", HttpStatusCode.InternalServerError);
+				}
+				finally
+				{
+					if (conn.State == ConnectionState.Open)
+						await conn.CloseAsync();
+				}
+			}
+
+			return BuildFetchSuccessResponse(
+				preview.TotalRows == 0 ? "No budget seats match this selection." : "Preview generated.",
+				preview);
+		}
+
+		// Delete budget seats for one or more departments. When no store is supplied this is a
+		// pan-India delete for those departments; supplying stores narrows it to those stores.
+		// Affected rows are copied to a timestamped backup table inside the same transaction.
+		public async Task<ExecuteAndReponse> DeleteSeatsByDepartmentAsync(List<int> deptSnos, List<string> locCodes, string? deletedBy = null)
+		{
+			var (where, bind, depts, codes) = BuildDeptDeleteFilter(deptSnos, locCodes);
+			if (depts.Count == 0)
+				return BuildExecuteErrorResponse("At least one department is required.", HttpStatusCode.BadRequest);
+
+			var scope = codes.Count == 0 ? "PanIndia" : $"Stores{codes.Count}";
+			var bak = $"BGTSEATMaster_DelBak_{DateTime.Now:yyyyMMdd_HHmmss}_Depts{depts.Count}_{scope}";
+
+			using (var conn = _context.Database.GetDbConnection())
+			{
+				await conn.OpenAsync();
+				using var tx = conn.BeginTransaction();
+				try
+				{
+					int cnt;
+					using (var c0 = (SqlCommand)conn.CreateCommand())
+					{
+						c0.Transaction = (SqlTransaction)tx;
+						c0.CommandText = $"SELECT COUNT(*) FROM dbo.BGTSEATMaster WHERE {where}";
+						bind(c0);
+						cnt = Convert.ToInt32(await c0.ExecuteScalarAsync());
+					}
+					if (cnt == 0)
+					{
+						tx.Rollback();
+						var scopeText = codes.Count == 0
+							? "across all stores"
+							: $"in store(s): {string.Join(", ", codes)}";
+						return BuildExecuteErrorResponse(
+							$"No budget seats found for the selected department(s) {scopeText}.", HttpStatusCode.NotFound);
+					}
+
+					using (var cb = (SqlCommand)conn.CreateCommand())
+					{
+						cb.Transaction = (SqlTransaction)tx;
+						cb.CommandText = $"SELECT * INTO dbo.[{bak}] FROM dbo.BGTSEATMaster WHERE {where}";
+						bind(cb);
+						await cb.ExecuteNonQueryAsync();
+					}
+
+					int del;
+					using (var cd = (SqlCommand)conn.CreateCommand())
+					{
+						cd.Transaction = (SqlTransaction)tx;
+						cd.CommandText = $"DELETE FROM dbo.BGTSEATMaster WHERE {where}";
+						bind(cd);
+						del = await cd.ExecuteNonQueryAsync();
+					}
+
+					var key = $"Depts: {string.Join(", ", depts)}" +
+							  (codes.Count == 0 ? " | Stores: ALL (pan-India)" : $" | Stores: {string.Join(", ", codes)}");
+					await WriteBgtDeleteAuditAsync(conn, tx, "DELETE_BY_DEPARTMENT", deletedBy,
+						key, $"Deleted {del} row(s). Backup={bak}");
+
+					tx.Commit();
+
+					var where2 = codes.Count == 0
+						? "across ALL stores (pan-India)"
+						: $"in {codes.Count} store(s): {string.Join(", ", codes)}";
+					return BuildExecuteSuccessResponse(
+						$"Deleted {del} budget seat(s) for {depts.Count} department(s) {where2}. Backup saved as dbo.{bak}.");
+				}
+				catch (SqlException ex)
+				{
+					try { tx.Rollback(); } catch { }
+					return BuildExecuteErrorResponse(ex.Message, HttpStatusCode.BadRequest);
+				}
+				catch (Exception ex)
+				{
+					try { tx.Rollback(); } catch { }
+					return BuildExecuteErrorResponse($"Error deleting seats for selected department(s): {ex.Message}", HttpStatusCode.InternalServerError);
+				}
+				finally
+				{
+					if (conn.State == ConnectionState.Open)
+						await conn.CloseAsync();
+				}
+			}
+		}
+
+		// Delete EVERY budget seat (whole table). Backs up the FULL table to a timestamped table
+		// first, then deletes all rows. Backup + delete run in one transaction (atomic).
+		public async Task<ExecuteAndReponse> DeleteAllSeatsAsync(string? deletedBy = null)
+		{
+			var bak = $"BGTSEATMaster_DelBak_All_{DateTime.Now:yyyyMMdd_HHmmss}";
+
+			using (var conn = _context.Database.GetDbConnection())
+			{
+				await conn.OpenAsync();
+				using var tx = conn.BeginTransaction();
+				try
+				{
+					int cnt;
+					using (var c0 = conn.CreateCommand())
+					{
+						c0.Transaction = tx;
+						c0.CommandText = "SELECT COUNT(*) FROM dbo.BGTSEATMaster";
+						cnt = Convert.ToInt32(await c0.ExecuteScalarAsync());
+					}
+					if (cnt == 0)
+					{
+						tx.Rollback();
+						return BuildExecuteErrorResponse("BGTSEATMaster is already empty.", HttpStatusCode.NotFound);
+					}
+
+					using (var cb = conn.CreateCommand())
+					{
+						cb.Transaction = tx;
+						cb.CommandText = $"SELECT * INTO dbo.[{bak}] FROM dbo.BGTSEATMaster";
+						await cb.ExecuteNonQueryAsync();
+					}
+
+					int del;
+					using (var cd = conn.CreateCommand())
+					{
+						cd.Transaction = tx;
+						cd.CommandText = "DELETE FROM dbo.BGTSEATMaster";
+						del = await cd.ExecuteNonQueryAsync();
+					}
+
+					await WriteBgtDeleteAuditAsync(conn, tx, "DELETE_ALL", deletedBy,
+						null, $"Deleted ALL {del} row(s). Backup={bak}");
+
+					tx.Commit();
+					return BuildExecuteSuccessResponse($"Deleted ALL {del} budget seat(s). Full backup saved as dbo.{bak}.");
+				}
+				catch (SqlException ex)
+				{
+					try { tx.Rollback(); } catch { }
+					return BuildExecuteErrorResponse(ex.Message, HttpStatusCode.BadRequest);
+				}
+				catch (Exception ex)
+				{
+					try { tx.Rollback(); } catch { }
+					return BuildExecuteErrorResponse($"Error deleting all seats: {ex.Message}", HttpStatusCode.InternalServerError);
 				}
 				finally
 				{
