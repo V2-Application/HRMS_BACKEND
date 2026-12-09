@@ -186,7 +186,9 @@ namespace HRMSAPI.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode(500, new { Status = false, Message = "Completed FNF Excel upload error", Error = ex.Message });
+                // Put the real reason in Message too -- the uploader shows Message, and the bare
+                // "Completed FNF Excel upload error" gave HR nothing to fix.
+                return StatusCode(500, new { Status = false, Message = "Completed FNF Excel upload error: " + ex.Message, Error = ex.Message });
             }
         }
 

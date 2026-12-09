@@ -41,7 +41,7 @@ namespace HRMSAPI.Interfaces
 
         Task<List<AttendanceRegularizationRequestDto>> GetRegularizationRequestsSelfAsync(long EmployeeId);
         Task<AttendanceRecordGeo> GeoLocationAttendance(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address);
-        Task<AttendanceRecordGeo> GeoLocationAttendanceWithProc(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address, IFormFile? proofFile = null);
+        Task<AttendanceRecordGeo> GeoLocationAttendanceWithProc(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address, IFormFile? proofFile = null, string? employeeRemarks = null);
 
         Task<(List<EmployeeAttendanceDetailDto> Employees, int TotalCount, int CurrentPageNumber, int ActiveCount, int InactiveCount, int AbscondCount, int LocCount)> GetEmployeeAttendanceDetailsAsync(
             int pageNumber = 1,

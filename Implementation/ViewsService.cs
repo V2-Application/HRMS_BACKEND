@@ -794,6 +794,92 @@ namespace HRMSAPI.Implementation
                 return BuildFetchErrorResponse(ex.Message, System.Net.HttpStatusCode.BadRequest);
             }
         }
+        /// <summary>
+        /// Salary Consolidate report (same output as DataV2 report 483 "Salary_Consolidate_Data").
+        /// Runs dbo.USP_Consolidate_Salary_format_HRMS and writes the workbook in the same layout:
+        /// Sheet1 = salary month, Sheet2 = report rows (column names/order exactly as the proc returns them).
+        /// </summary>
+        public async Task<byte[]> ExportConsolidateSalaryToExcelAsync(string salaryMonth = null)
+        {
+            // Dates the proc returns as 'yyyy-MM-dd' text are shown as dd/MM/yyyy text in the existing report.
+            var ymd = new Regex(@"^(\d{4})-(\d{2})-(\d{2})$");
+
+            var conn = _context.Database.GetDbConnection();
+            var openedHere = conn.State != ConnectionState.Open;
+            if (openedHere) await conn.OpenAsync();
+            try
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "dbo.USP_Consolidate_Salary_format_HRMS";
+                cmd.CommandType = CommandType.StoredProcedure;
+                cmd.CommandTimeout = 600;
+                var p = cmd.CreateParameter();
+                p.ParameterName = "@SalaryMonth";
+                p.DbType = DbType.AnsiString;
+                p.Size = 30;
+                p.Value = string.IsNullOrWhiteSpace(salaryMonth) ? DBNull.Value : salaryMonth.Trim();
+                cmd.Parameters.Add(p);
+
+                using var reader = await cmd.ExecuteReaderAsync();
+
+                // Result set 1: the salary month the report was built for.
+                string month = null;
+                if (await reader.ReadAsync() && !reader.IsDBNull(0))
+                    month = reader.GetValue(0)?.ToString();
+                if (!await reader.NextResultAsync())
+                    throw new InvalidOperationException("Salary consolidate report returned no data result set.");
+
+                using var workbook = new XLWorkbook();
+                var monthSheet = workbook.Worksheets.Add("Sheet1");
+                monthSheet.Cell(1, 1).Value = "Column1";
+                monthSheet.Cell(2, 1).Value = month ?? string.Empty;
+
+                // Result set 2: the report itself.
+                var ws = workbook.Worksheets.Add("Sheet2");
+                int colCount = reader.FieldCount;
+                for (int c = 0; c < colCount; c++)
+                    ws.Cell(1, c + 1).Value = reader.GetName(c);
+
+                int row = 1;
+                while (await reader.ReadAsync())
+                {
+                    row++;
+                    for (int c = 0; c < colCount; c++)
+                    {
+                        if (reader.IsDBNull(c)) continue;
+                        var cell = ws.Cell(row, c + 1);
+                        switch (reader.GetValue(c))
+                        {
+                            case string s:
+                                var m = ymd.Match(s);
+                                cell.SetValue(m.Success ? $"{m.Groups[3].Value}/{m.Groups[2].Value}/{m.Groups[1].Value}" : s);
+                                break;
+                            case DateTime dt:
+                                cell.Value = dt.ToOADate();   // existing report keeps LAST_PUNCH as a raw Excel date number
+                                break;
+                            case decimal d: cell.Value = d; break;
+                            case double db: cell.Value = db; break;
+                            case float f: cell.Value = f; break;
+                            case int i: cell.Value = i; break;
+                            case long l: cell.Value = l; break;
+                            case short sh: cell.Value = sh; break;
+                            case byte b: cell.Value = b; break;
+                            case bool bo: cell.Value = bo; break;
+                            default: cell.SetValue(reader.GetValue(c).ToString()); break;
+                        }
+                    }
+                }
+
+                using var stream = new MemoryStream();
+                workbook.SaveAs(stream);
+                return stream.ToArray();
+            }
+            finally
+            {
+                if (openedHere) await conn.CloseAsync();
+            }
+        }
+
         public async Task<FetchAndResponse> GetSalaryFormatAsync(string ecode = null, bool asExcel = false, int page = 1, int pageSize = 20)
         {
             try

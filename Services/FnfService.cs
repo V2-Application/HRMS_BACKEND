@@ -1742,6 +1742,16 @@ ELSE
                     PaymentRemarks = remarks
                 };
 
+                // A value longer than its DB column (or a Days/EL Days number outside int range)
+                // used to fail the WHOLE upload with "String or binary data would be truncated" /
+                // "Arithmetic overflow". Skip just that row and say which column is wrong.
+                var rowProblems = ValidateCompletedFnfRow(fnfRow);
+                if (rowProblems.Count > 0)
+                {
+                    validationErrors.Add($"Row {row.RowNumber()} (Ecode {ecode}): {string.Join("; ", rowProblems)}.");
+                    continue;
+                }
+
                 rows.Add(fnfRow);
             }
 
@@ -1759,6 +1769,15 @@ ELSE
                 };
             }
 
+            // Trim text so trailing spaces / stray whitespace never count toward the column limits.
+            foreach (var r in rows)
+            {
+                r.SalaryMonth = NullIfBlank(r.SalaryMonth);
+                r.CalculatedAs = NullIfBlank(r.CalculatedAs);
+                r.ChequeNo = NullIfBlank(r.ChequeNo);
+                r.PaymentVoucherNo = NullIfBlank(r.PaymentVoucherNo);
+            }
+
             // Fast, single set-based DB call — stores the sheet values as-is (no per-row recalculation).
             var request = new FnfBulkUploadRequestDto { Rows = rows, User = user };
             var response = await BulkUploadAsync(request);
@@ -1769,10 +1788,58 @@ ELSE
                 response.ErrorMessages ??= new List<string>();
                 response.ErrorMessages.AddRange(validationErrors);
                 response.Message = (response.Message ?? "").TrimEnd() +
-                    $" Skipped {validationErrors.Count} row(s) missing Ecode/Remarks.";
+                    $" Skipped {validationErrors.Count} row(s): " + string.Join(" ", validationErrors.Take(10)) +
+                    (validationErrors.Count > 10 ? $" ... and {validationErrors.Count - 10} more." : "");
             }
 
             return response;
+        }
+
+        private static string? NullIfBlank(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+
+        // Column limits of FNF_Additions / FNF_Payment (same on dev and prod, checked 02-Dec-2026).
+        private static List<string> ValidateCompletedFnfRow(FnfBulkUploadRowDto r)
+        {
+            var problems = new List<string>();
+            void Len(string col, string? value, int max)
+            {
+                var v = value?.Trim();
+                if (!string.IsNullOrEmpty(v) && v.Length > max)
+                    problems.Add($"{col} is {v.Length} characters, max {max}");
+            }
+            void Whole(string col, decimal? value)
+            {
+                if (value.HasValue && (value.Value > int.MaxValue || value.Value < int.MinValue))
+                    problems.Add($"{col} value {value.Value} is too large");
+            }
+            void Amount(string col, decimal? value)
+            {
+                // decimal(18,2): at most 16 digits before the decimal point
+                if (value.HasValue && Math.Abs(value.Value) >= 10_000_000_000_000_000m)
+                    problems.Add($"{col} value {value.Value} is too large");
+            }
+
+            Len("SalaryMonth", r.SalaryMonth, 50);
+            Len("CalculatedAs", r.CalculatedAs, 200);
+            Len("PaymentStatus", r.PaymentStatus, 50);
+            Len("ChequeNo", r.ChequeNo, 50);
+            Len("PaymentVoucherNo", r.PaymentVoucherNo, 50);
+            Len("PaymentRemarks", r.PaymentRemarks, 500);
+            Whole("Days", r.Days);
+            Whole("ELDays", r.ELDays);
+            foreach (var (col, val) in new (string, decimal?)[] {
+                ("UnpaidSalaryAmount", r.UnpaidSalaryAmount), ("Rate", r.Rate), ("Bonus", r.Bonus),
+                ("Gratuity", r.Gratuity), ("E_LeaveAmount", r.E_LeaveAmount), ("NoticeSalary", r.NoticeSalary),
+                ("OtherAddition1", r.OtherAddition1), ("OtherAddition2", r.OtherAddition2),
+                ("OtherAddition3", r.OtherAddition3), ("OtherAddition4", r.OtherAddition4),
+                ("LoanBalance", r.LoanBalance), ("AdvanceBalance", r.AdvanceBalance),
+                ("OtherDeduction1", r.OtherDeduction1), ("OtherDeduction2", r.OtherDeduction2),
+                ("OtherDeduction3", r.OtherDeduction3), ("OtherDeduction4", r.OtherDeduction4),
+                ("TotalPayable", r.TotalPayable), ("TDS", r.TDS), ("NetPayable", r.NetPayable),
+                ("DepositOn", r.DepositOn), ("SendForPaymentAmount", r.SendForPaymentAmount),
+                ("AmountPaid", r.AmountPaid) })
+                Amount(col, val);
+            return problems;
         }
 
         private static DateTime? GetDateTimeValue(IXLCell cell)
@@ -1973,10 +2040,15 @@ ELSE
             string fnfSql = $@"
 SELECT * FROM (
     SELECT
-        CASE WHEN p.ChequeNo IS NOT NULL AND (
-                 ISNULL(LTRIM(RTRIM(p.ChequeNo)),'')<>'' OR ISNULL(LTRIM(RTRIM(p.PaymentVoucherNo)),'')<>''
-              OR ISNULL(LTRIM(RTRIM(p.PayStatus)),'') IN ({doneStatuses}) )
-             THEN 'Completed' ELSE 'Processed' END AS StatusBucket,
+        -- Same rule as vw_FNF_AccountsList_Unpaid (Processed tab). The old rule also required
+        -- ChequeNo IS NOT NULL, so uploaded FNFs (status Transfered, no cheque) were exported as
+        -- 'Processed' and missing from a 'Completed' export (fixed 09-Dec-2026).
+        CASE WHEN p.PaymentId IS NULL THEN 'Processed'   -- no payment row
+             WHEN ISNULL(LTRIM(RTRIM(p.ChequeNo)),'') = ''
+              AND ISNULL(LTRIM(RTRIM(p.PaymentVoucherNo)),'') = ''
+              AND ISNULL(LTRIM(RTRIM(p.PayStatus)),'') NOT IN ({doneStatuses})
+                  THEN 'Processed'
+             ELSE 'Completed' END AS StatusBucket,
         e.Ecode,
         {nameExpr} AS EmployeeName,
         dept.DepartmentName, desg.DesignationName, l.LocationName, l.STCode,
@@ -2007,7 +2079,7 @@ SELECT * FROM (
     LEFT JOIN dbo.tblLocation l ON l.LocationId = e.LocationId
     LEFT JOIN dbo.FNF_Additions a ON a.FNFId = h.FNFId
     LEFT JOIN dbo.FNF_Deductions d ON d.FNFId = h.FNFId
-    OUTER APPLY (SELECT TOP 1 p2.SendForPaymentAmount, p2.AmountPaid, p2.[Status] AS PayStatus, p2.ChequeNo, p2.ChequeDate, p2.PaymentVoucherNo, p2.Remarks AS PayRemarks
+    OUTER APPLY (SELECT TOP 1 p2.PaymentId, p2.SendForPaymentAmount, p2.AmountPaid, p2.[Status] AS PayStatus, p2.ChequeNo, p2.ChequeDate, p2.PaymentVoucherNo, p2.Remarks AS PayRemarks
                  FROM dbo.FNF_Payment p2 WHERE p2.FNFId = h.FNFId ORDER BY p2.PaymentId DESC) p
     OUTER APPLY (SELECT TOP 1 s.paybledays, s.[PF(Total)], s.[ESIC(Total)], s.PTax
                  FROM dbo.EmpAttendanceViewSnapshot s WHERE s.Ecode = e.Ecode AND s.[Month-Year] = a.SalaryMonth) sn

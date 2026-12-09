@@ -12,6 +12,8 @@ namespace HRMSAPI.DTO
         public string? Device { get; set; }
         public string? Address { get; set; }
         public IFormFile? Proof { get; set; }
+        /// <summary>Employee's remark typed on Clock In / Clock Out (mandatory). Stored in AttendanceRecord.EmployeeRemarks.</summary>
+        public string? Remarks { get; set; }
     }
     public sealed class DailyAttendanceSummaryDto
     {
@@ -60,6 +62,7 @@ namespace HRMSAPI.DTO
         public string? Remarks { get; set; }   // <-- NEW
         public string? Address { get; set; }   // Added Address field
         public string? ProofPath { get; set; } // Added ProofPath for media proof
+        public string? EmployeeRemarks { get; set; } // employee's own Clock In / Clock Out remark
     }
     public sealed class SetGeoAttendanceStatusDto
     {

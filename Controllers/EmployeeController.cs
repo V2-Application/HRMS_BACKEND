@@ -200,6 +200,75 @@ WHERE l.rn = 1";
             return dict;
         }
 
+        // Ecode -> how the employee was inactivated: the option picked in the inactivation modal
+        // (Resignation / Blacklist / Absconding / Termination), its sub-reason, and when. Read-only.
+        //
+        // The option is not stored in one column; it is reconstructed from the employee's LATEST
+        // inactivation row in tblEmployeeActiveInActiveHistories (ActionPerformed = 'False'):
+        //   Blacklist  = BlackListReasonId present
+        //   Absconding = AbscondingReasonId present, or ResignationTypeId = 10
+        //   Termination = ResignationTypeId = 3 (Termination option, or Bulk Inactivate type);
+        //                 the reason is the Remarks typed with it
+        //   Resignation = otherwise (sub-reason = tblEmployee.DOL_Reason -> ReasonForLeaving,
+        //                 else the tblResignationType chosen in Bulk Inactivate)
+        // Only filled for employees who are inactive now. Older inactivations that predate the
+        // history table fall back to the latest separation record (IsAbscond -> Absconding,
+        // otherwise Resignation); employees with neither stay blank.
+        private async Task<Dictionary<string, (string? Type, string? Reason, string? On)>> GetInactivationTypeMap(System.Data.Common.DbConnection conn)
+        {
+            var dict = new Dictionary<string, (string?, string?, string?)>(StringComparer.OrdinalIgnoreCase);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandTimeout = 0;
+            cmd.CommandText = @"
+WITH h AS (
+    SELECT x.EmpId, x.BlackListReasonId, x.AbscondingReasonId, x.ResignationTypeId, x.CreatedOn, x.Remarks,
+           ROW_NUMBER() OVER (PARTITION BY x.EmpId ORDER BY x.Id DESC) AS rn
+    FROM dbo.tblEmployeeActiveInActiveHistories x
+    WHERE x.ActionPerformed IN ('False', '0') AND ISNULL(x.IsDeleted, 0) = 0  -- nvarchar column
+),
+s AS (
+    SELECT y.EmployeeId, y.IsAbscond, y.ResignationTypeId,
+           ROW_NUMBER() OVER (PARTITION BY y.EmployeeId ORDER BY y.EmployeeSeprationId DESC) AS rn
+    FROM dbo.tblEmployeeSepration y
+)
+SELECT e.Ecode,
+       CASE WHEN h.EmpId IS NOT NULL THEN
+                CASE WHEN h.BlackListReasonId IS NOT NULL THEN 'Blacklist'
+                     WHEN h.AbscondingReasonId IS NOT NULL OR h.ResignationTypeId = 10 THEN 'Absconding'
+                     WHEN h.ResignationTypeId = 3 THEN 'Termination'
+                     ELSE 'Resignation' END
+            WHEN s.EmployeeId IS NOT NULL THEN
+                CASE WHEN s.IsAbscond = 1 OR s.ResignationTypeId = 10 THEN 'Absconding'
+                     WHEN s.ResignationTypeId = 3 THEN 'Termination'
+                     ELSE 'Resignation' END
+            ELSE 'Resignation'   -- older separations with no inactivation / resignation record
+       END AS InactivationType,
+       CASE WHEN h.EmpId IS NULL THEN NULL
+            WHEN h.BlackListReasonId IS NOT NULL THEN br.BlacklistReasonName
+            WHEN h.AbscondingReasonId IS NOT NULL OR h.ResignationTypeId = 10 THEN ar.AbscondingReasonName
+            WHEN h.ResignationTypeId = 3 THEN NULLIF(LTRIM(RTRIM(h.Remarks)), '')
+            ELSE COALESCE(rl.ReasonForLeaving, rt.ResignationTypeName) END AS InactivationReason,
+       CONVERT(VARCHAR(10), h.CreatedOn, 105) AS InactivatedOn
+FROM dbo.tblEmployee e
+LEFT JOIN h ON h.EmpId = CAST(e.EmployeeId AS VARCHAR(20)) AND h.rn = 1
+LEFT JOIN s ON s.EmployeeId = e.EmployeeId AND s.rn = 1
+LEFT JOIN dbo.tblBlacklistReason br ON br.BlacklistReasonId = h.BlackListReasonId
+LEFT JOIN dbo.tblAbscondingReason ar ON ar.AbscondingReasonId = h.AbscondingReasonId
+LEFT JOIN dbo.ReasonForLeaving rl ON rl.ReasonID = e.DOL_Reason
+LEFT JOIN dbo.tblResignationType rt ON rt.ResignationTypeId = h.ResignationTypeId
+WHERE e.IsActive = 0 AND e.Ecode IS NOT NULL";
+
+            using var rdr = await cmd.ExecuteReaderAsync();
+            while (await rdr.ReadAsync())
+            {
+                var ec = rdr.IsDBNull(0) ? null : rdr.GetString(0)?.Trim();
+                if (string.IsNullOrEmpty(ec)) continue;
+                string? S(int i) => rdr.IsDBNull(i) ? null : rdr.GetString(i);
+                dict[ec] = (S(1), S(2), S(3));
+            }
+            return dict;
+        }
+
         // Builds a map of Ecode -> (subDept1, subDept2, subDept3) names from tblEmployee +
         // tblSubDepartment. Read-only; used to enrich Employee Master report downloads.
         /// <summary>
@@ -439,10 +508,12 @@ WHERE l.rn = 1;";
                 await using var punchConn = new SqlConnection(connStr);
                 await using var roleConn = new SqlConnection(connStr);
                 await using var familyConn = new SqlConnection(connStr);
+                await using var inactTypeConn = new SqlConnection(connStr);
 
                 await Task.WhenAll(
                     mainConn.OpenAsync(), approverConn.OpenAsync(), detailsConn.OpenAsync(),
-                    subDeptConn.OpenAsync(), punchConn.OpenAsync(), roleConn.OpenAsync(), familyConn.OpenAsync());
+                    subDeptConn.OpenAsync(), punchConn.OpenAsync(), roleConn.OpenAsync(), familyConn.OpenAsync(),
+                    inactTypeConn.OpenAsync());
 
                 var dataTableTask = LoadEmployeeExcelDataTableAsync(mainConn, isActive, allEmployee, companyId);
                 var approverMapTask = GetResignationApproverMap(approverConn);
@@ -451,8 +522,9 @@ WHERE l.rn = 1;";
                 var punchLocationMapTask = GetLastPunchLocationMap(punchConn);
                 var hrRoleNameMapTask = GetEmployeeHrRoleNameMapByEcode(roleConn);
                 var familyMapTask = GetFamilyExportMapByEcode(familyConn);
+                var inactTypeMapTask = GetInactivationTypeMap(inactTypeConn);
 
-                await Task.WhenAll(dataTableTask, approverMapTask, resignationDetailsMapTask, subDeptMapTask, punchLocationMapTask, hrRoleNameMapTask, familyMapTask);
+                await Task.WhenAll(dataTableTask, approverMapTask, resignationDetailsMapTask, subDeptMapTask, punchLocationMapTask, hrRoleNameMapTask, familyMapTask, inactTypeMapTask);
 
                 var dataTable = dataTableTask.Result;
                 var approverMap = approverMapTask.Result;
@@ -529,6 +601,32 @@ WHERE l.rn = 1;";
                             row["Is Absconding"] = rd.IsAbscond ?? (object)DBNull.Value;
                         }
                     }
+                }
+
+                // Separated employees: "Resignation Type" = the option they were inactivated with --
+                // Resignation / Absconding / Blacklist / Termination (01-Dec-2026, was the resignation
+                // application's type, blank for most). That old value moves to "Resignation Application
+                // Type". Followed by "Inactivation Reason" and "Inactivated On". Active employees keep
+                // their resignation application's type (e.g. a pending resignation).
+                if (ecodeColumn != null)
+                {
+                    var inactTypeMap = inactTypeMapTask.Result;
+                    foreach (var c in new[] { "Resignation Type", "Resignation Application Type", "Inactivation Reason", "Inactivated On" })
+                        if (!dataTable.Columns.Contains(c)) dataTable.Columns.Add(c, typeof(string));
+                    foreach (DataRow row in dataTable.Rows)
+                    {
+                        var ec = row[ecodeColumn]?.ToString()?.Trim();
+                        row["Resignation Application Type"] = row["Resignation Type"];
+                        if (!string.IsNullOrEmpty(ec) && inactTypeMap.TryGetValue(ec, out var it))
+                        {
+                            row["Resignation Type"] = it.Type ?? (object)DBNull.Value;
+                            row["Inactivation Reason"] = it.Reason ?? (object)DBNull.Value;
+                            row["Inactivated On"] = it.On ?? (object)DBNull.Value;
+                        }
+                    }
+                    int at = dataTable.Columns["Resignation Type"].Ordinal + 1;
+                    foreach (var c in new[] { "Inactivation Reason", "Inactivated On", "Resignation Application Type" })
+                        dataTable.Columns[c].SetOrdinal(Math.Min(at++, dataTable.Columns.Count - 1));
                 }
 
                 // The HR job role recorded against the employee (dbo.tblRoleMaster via

@@ -935,6 +935,16 @@ namespace HRMSAPI.Implementation
                 //}
 
                 ////var candidateData = await GetOneRecordWithTrackingAsync<Data.Candidate>(row => row.Id == employee.CandidateInfo.Cid);
+
+                // Emp. Code is not editable for anyone (01-Dec-2026): attendance / salary are keyed
+                // by ecode. A request that tries to change it is refused.
+                {
+                    string oldCode = (employeeData.Ecode ?? "").Trim();
+                    string newCode = (employee.candidateInfo.empCode ?? "").Trim();
+                    if (oldCode.Length > 0 && !string.Equals(oldCode, newCode, StringComparison.OrdinalIgnoreCase))
+                        return BuildExecuteErrorResponse("Emp. Code cannot be changed.", HttpStatusCode.BadRequest);
+                }
+
                 employeeData.PreferredLocation = employee.candidateInfo.PreferredLocation ?? "";
                 employeeData.fingerprintRegistered = employee.candidateInfo.fingerprintRegistered;
                 employeeData.TITLE = employee.candidateInfo.title ?? "";
@@ -1467,6 +1477,22 @@ namespace HRMSAPI.Implementation
                     int excelRowNo = 1; // header is row 1; first data row = 2
                     var rows = worksheet.RowsUsed().Skip(1); // Skip header row
 
+                    // Company (column 37) lookup, loaded once on first use
+                    Dictionary<string, int> companyByKey = null;
+                    var companyNames = await _context.tblCompanies.AsNoTracking().OrderBy(c => c.CompanyId).Select(c => c.CompanyName).ToListAsync();
+                    var companyErrors = new List<string>();
+                    async Task<Dictionary<string, int>> LoadCompanyLookupAsync()
+                    {
+                        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var c in await _context.tblCompanies.AsNoTracking().ToListAsync())
+                        {
+                            if (!string.IsNullOrWhiteSpace(c.CompanyName))
+                                map[System.Text.RegularExpressions.Regex.Replace(c.CompanyName.Trim(), @"\s+", " ").ToUpperInvariant()] = c.CompanyId;
+                            map[c.CompanyId.ToString()] = c.CompanyId;   // the id also works
+                        }
+                        return map;
+                    }
+
                     // Duplicate ECODE check
                     var ecodeList = rows
                         .Select(r => r.Cell(1).GetValue<string>()?.Trim())
@@ -1665,13 +1691,18 @@ namespace HRMSAPI.Implementation
                         var esicNo = row.Cell(36).GetValue<string>();
                         if (!string.IsNullOrWhiteSpace(esicNo)) employee.ESICNO = esicNo;
 
-                        // Column 37: Company
-                        var companyName = row.Cell(37).GetValue<string>();
+                        // Column 37: Company (company group: V2R / V2S / PT / CT / Aquatica / V2 Pathshala).
+                        // Matched by name ignoring case / extra spaces, or by CompanyId; an unknown value is
+                        // reported (the rest of the row still saves) instead of being skipped silently.
+                        var companyName = row.Cell(37).GetValue<string>()?.Trim();
                         if (!string.IsNullOrWhiteSpace(companyName))
                         {
-                            var company = await _context.tblCompanies.FirstOrDefaultAsync(c => c.CompanyName == companyName);
-                            if (company != null)
-                                employee.CompanyId = company.CompanyId;
+                            companyByKey ??= await LoadCompanyLookupAsync();
+                            var key = System.Text.RegularExpressions.Regex.Replace(companyName, @"\s+", " ").ToUpperInvariant();
+                            if (companyByKey.TryGetValue(key, out var companyId))
+                                employee.CompanyId = companyId;
+                            else
+                                companyErrors.Add($"Row {excelRowNo} ({empCode}): Company '{companyName}' not found (use one of: {string.Join(", ", companyNames)})");
                         }
 
                         // Column 38: Reporting Manager Ecode
@@ -1833,7 +1864,12 @@ namespace HRMSAPI.Implementation
                     }
 
                     int ra = await _context.SaveChangesAsync();
-                    if (ra < 1) return BuildExecuteErrorResponse("Unable to update data.", HttpStatusCode.BadRequest);
+                    if (ra < 1)
+                        return BuildExecuteErrorResponse(
+                            companyErrors.Count > 0
+                                ? $"Unable to update data. {companyErrors.Count} Company value(s) could not be applied: {string.Join(" | ", companyErrors.Take(20))}"
+                                : "Unable to update data.",
+                            HttpStatusCode.BadRequest);
                     var updMsg = "Employee records updated successfully";
                     if (subDeptErrors.Count > 0)
                         updMsg += $". Note: {subDeptErrors.Count} sub-department value(s) could not be applied: {string.Join(" | ", subDeptErrors.Take(20))}";
@@ -1841,6 +1877,8 @@ namespace HRMSAPI.Implementation
                         updMsg += $". Note: {dateErrors.Count} date value(s) could not be applied: {string.Join(" | ", dateErrors.Take(20))}";
                     if (hrRoleErrors.Count > 0)
                         updMsg += $". Note: {hrRoleErrors.Count} Role value(s) could not be applied: {string.Join(" | ", hrRoleErrors.Take(20))}";
+                    if (companyErrors.Count > 0)
+                        updMsg += $". Note: {companyErrors.Count} Company value(s) could not be applied: {string.Join(" | ", companyErrors.Take(20))}";
                     return BuildExecuteSuccessResponse(updMsg);
                 }
             }
@@ -2867,6 +2905,16 @@ namespace HRMSAPI.Implementation
                     if (emp == null)
                         return BuildExecuteErrorResponse("No Employee Data Found", HttpStatusCode.NotFound);
 
+                    // Optional Date of Leaving from the popup: not before DOJ, not in the future.
+                    DateTime? manualDol = !request.isactive && request.dateOfLeaving.HasValue ? request.dateOfLeaving.Value.Date : null;
+                    if (manualDol.HasValue)
+                    {
+                        if (manualDol.Value > DateTime.Today)
+                            return BuildExecuteErrorResponse("Date of Leaving cannot be in the future.", HttpStatusCode.BadRequest);
+                        if (emp.DOJ.HasValue && manualDol.Value < emp.DOJ.Value.Date)
+                            return BuildExecuteErrorResponse($"Date of Leaving cannot be before the Date of Joining ({emp.DOJ.Value:dd-MMM-yyyy}).", HttpStatusCode.BadRequest);
+                    }
+
                     emp.IsActive = request.isactive;
                     emp.IsDeleted = !request.isactive;
                     emp.LastUpdatedBy = string.IsNullOrWhiteSpace(request.lastUpdatedBy) ? "System" : request.lastUpdatedBy;
@@ -2874,8 +2922,16 @@ namespace HRMSAPI.Implementation
                     emp.UpdatedOn = DateTime.UtcNow;
                     emp.ActiveInActiveRemarks = request.remarks;
 
-                    if (!request.isactive)
+                    if (!request.isactive && manualDol.HasValue)
                     {
+                        // Date of Leaving filled in the popup -> straight to the employee master
+                        emp.DateOfLeft = manualDol.Value;
+                        emp.DeletedOn = DateTime.UtcNow;
+                        emp.DOL_Reason = request.reasonid;
+                    }
+                    else if (!request.isactive)
+                    {
+                        // Date of Leaving left blank -> existing process (unchanged)
                         var leavingData = _context
      .Database
      .SqlQueryRaw<DateTime?>(
@@ -3083,6 +3139,42 @@ namespace HRMSAPI.Implementation
                     $"Already inactive employee(s): {string.Join(",", alreadyInactive.Select(e => e.Ecode))}",
                     HttpStatusCode.BadRequest);
 
+            // Optional per-employee Date of Leaving (sheet column B). Validated up front so a bad
+            // date stops the whole upload instead of inactivating only part of the list.
+            var dolByEcode = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(request.DolByEcodeJson))
+            {
+                Dictionary<string, string>? raw;
+                try
+                {
+                    raw = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(request.DolByEcodeJson);
+                }
+                catch (Exception ex)
+                {
+                    return BuildExecuteErrorResponse($"Invalid DolByEcodeJson: {ex.Message}", HttpStatusCode.BadRequest);
+                }
+                var dolErrors = new List<string>();
+                var empByEcode = employees.Where(e => !string.IsNullOrWhiteSpace(e.Ecode))
+                    .GroupBy(e => e.Ecode.Trim(), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+                foreach (var (ecodeKey, dateText) in raw ?? new())
+                {
+                    if (string.IsNullOrWhiteSpace(dateText)) continue;
+                    if (!DateTime.TryParseExact(dateText.Trim(), "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.None, out var dol))
+                    { dolErrors.Add($"{ecodeKey}: '{dateText}' is not a valid date"); continue; }
+                    if (!empByEcode.TryGetValue(ecodeKey.Trim(), out var target)) continue;   // not in this inactivation
+                    if (dol.Date > DateTime.Today)
+                    { dolErrors.Add($"{ecodeKey}: Date of Leaving {dol:dd-MM-yyyy} is in the future"); continue; }
+                    if (target.DOJ.HasValue && dol.Date < target.DOJ.Value.Date)
+                    { dolErrors.Add($"{ecodeKey}: Date of Leaving {dol:dd-MM-yyyy} is before the Date of Joining {target.DOJ.Value:dd-MM-yyyy}"); continue; }
+                    dolByEcode[ecodeKey.Trim()] = dol.Date;
+                }
+                if (dolErrors.Count > 0)
+                    return BuildExecuteErrorResponse(
+                        $"Nothing was inactivated. Fix the Date of Leaving for {dolErrors.Count} employee(s): {string.Join(" | ", dolErrors.Take(25))}",
+                        HttpStatusCode.BadRequest);
+            }
+
             // Save the single shared attachment once
             string rootPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", "Uploads", "InactiveAttachments");
             if (!Directory.Exists(rootPath))
@@ -3114,6 +3206,14 @@ namespace HRMSAPI.Implementation
                     emp.DeletedOn = now;
                     emp.DOL_Reason = request.reasonid;
 
+                    // Date of Leaving given in the sheet for this Ecode -> straight to the employee master
+                    if (!string.IsNullOrWhiteSpace(emp.Ecode) && dolByEcode.TryGetValue(emp.Ecode.Trim(), out var sheetDol))
+                    {
+                        emp.DateOfLeft = sheetDol;
+                        continue;
+                    }
+
+                    // no date in the sheet -> existing process (unchanged)
                     var leavingData = _context.Database
                         .SqlQueryRaw<DateTime?>(
                             "EXEC dbo.sp_GetEmployeeEffectiveLeavingDate @EmployeeId",

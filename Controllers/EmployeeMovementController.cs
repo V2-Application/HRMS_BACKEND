@@ -189,16 +189,67 @@ WHERE a.SubModuleId = (SELECT TOP 1 m.SubModuleId FROM dbo.tblPageRouteMap m WHE
 
             string col = string.Equals(dateType, "effective", StringComparison.OrdinalIgnoreCase) ? "r.EffectiveDate" : "r.CreatedOn";
             var p = new[] { P("@F", from.Date), P("@T", to.Date.AddDays(1)) };
-            var requests = Query(conn, null, RequestSelect + $" WHERE {col} >= @F AND {col} < @T ORDER BY r.Id", p);
+            // + the employee's CURRENT master details (as on the report date) next to the request's From/To.
+            var requests = Query(conn, null, RequestSelect.Replace("SELECT r.*,", "SELECT r.*, cur.*,") + $@"
+OUTER APPLY (SELECT TOP 1 ce.MOBILE AS CurMobile, ce.[EMAIL ADDRESS] AS CurEmail, ce.GENDER AS CurGender, ce.DOB AS CurDob,
+                    ce.DOJ AS CurDoj, ce.IsActive AS CurIsActive, ce.DateOfLeft AS CurDateOfLeft,
+                    co.CompanyName AS CurCompany, cl.STCode AS CurStCode, cl.LocationName AS CurLocationName,
+                    cst.StateName AS CurState, crg.RegionName AS CurRegion, czn.ZoneName AS CurZone,
+                    cd.DepartmentName AS CurDepartmentName,
+                    cs1.SubDepartmentName AS CurSubDepartment1Name, cs2.SubDepartmentName AS CurSubDepartment2Name,
+                    cs3.SubDepartmentName AS CurSubDepartment3Name,
+                    cg.DesignationName AS CurDesignationName,
+                    ce.ReportHeadEcode AS CurReportHeadEcode, crm.[FULL NAME] AS CurReportHeadName,
+                    crmg.DesignationName AS CurReportHeadDesignation
+             FROM dbo.tblEmployee ce
+             LEFT JOIN dbo.tblCompany co        ON co.CompanyId = ce.CompanyId
+             LEFT JOIN dbo.tblLocation cl       ON cl.LocationId = ce.LocationId
+             LEFT JOIN dbo.tblState cst         ON cst.StateId = cl.StateId
+             LEFT JOIN dbo.tblRegion crg        ON crg.RegionId = cl.RegionId
+             LEFT JOIN dbo.tblZone czn          ON czn.Id = cl.ZoneId
+             LEFT JOIN dbo.tblDepartment cd     ON cd.DepartmentId = ce.DepartmentId
+             LEFT JOIN dbo.tblSubDepartment cs1 ON cs1.SubDepartmentId = ce.SubDepartmentId1
+             LEFT JOIN dbo.tblSubDepartment cs2 ON cs2.SubDepartmentId = ce.SubDepartmentId2
+             LEFT JOIN dbo.tblSubDepartment cs3 ON cs3.SubDepartmentId = ce.SubDepartmentId3
+             LEFT JOIN dbo.tblDesignation cg    ON cg.DesignationId = ce.DesignationId
+             LEFT JOIN dbo.tblEmployee crm      ON crm.Ecode = LTRIM(RTRIM(ce.ReportHeadEcode))
+             LEFT JOIN dbo.tblDesignation crmg  ON crmg.DesignationId = crm.DesignationId
+             WHERE ce.EmployeeId = r.EmployeeId) cur
+WHERE {col} >= @F AND {col} < @T ORDER BY r.Id", p);
             var steps = Query(conn, null, $@"
-SELECT s.RequestId, s.StepNo, s.StepName, s.ApproverEcode, a.FullName AS ApproverName,
+SELECT s.RequestId, s.StepNo, s.StepCode, s.StepName, s.ApproverEcode, a.FullName AS ApproverName,
        s.StatusId, s.ActionBy, s.ActionByName, s.ActionOn, s.Remarks
 FROM dbo.tblEmployeeMovementStep s
 JOIN dbo.tblEmployeeMovementRequest r ON r.Id = s.RequestId
 OUTER APPLY (SELECT TOP 1 x.[FULL NAME] AS FullName FROM dbo.tblEmployee x WHERE x.Ecode = s.ApproverEcode ORDER BY x.IsActive DESC) a
 WHERE {col} >= @F AND {col} < @T
 ORDER BY s.RequestId, s.StepNo", P("@F", from.Date), P("@T", to.Date.AddDays(1)));
-            return Ok(new { status = true, data = new { requests, steps } });
+            // Current reporting chain of each employee in the report: level 1 = RM, 2 = RM's RM, ... up to
+            // the top (max 15 levels; also stops on a self-reporting top or a loop).
+            var hierarchy = Query(conn, null, $@"
+WITH emp AS (
+    SELECT DISTINCT r.EmployeeId, e.ReportHeadEcode
+    FROM dbo.tblEmployeeMovementRequest r
+    JOIN dbo.tblEmployee e ON e.EmployeeId = r.EmployeeId
+    WHERE {col} >= @F AND {col} < @T AND ISNULL(LTRIM(RTRIM(e.ReportHeadEcode)), '') <> ''
+), chain AS (
+    SELECT emp.EmployeeId, 1 AS Lvl, m.Ecode, m.[FULL NAME] AS FullName, m.DesignationId, m.DepartmentId, m.LocationId,
+           m.IsActive, m.ReportHeadEcode, CAST('|' + m.Ecode + '|' AS varchar(400)) AS Path
+    FROM emp JOIN dbo.tblEmployee m ON m.Ecode = LTRIM(RTRIM(emp.ReportHeadEcode))
+    UNION ALL
+    SELECT c.EmployeeId, c.Lvl + 1, m.Ecode, m.[FULL NAME], m.DesignationId, m.DepartmentId, m.LocationId,
+           m.IsActive, m.ReportHeadEcode, CAST(c.Path + m.Ecode + '|' AS varchar(400))
+    FROM chain c JOIN dbo.tblEmployee m ON m.Ecode = LTRIM(RTRIM(c.ReportHeadEcode))
+    WHERE c.Lvl < 15 AND c.Path NOT LIKE '%|' + m.Ecode + '|%'
+)
+SELECT c.EmployeeId, c.Lvl, c.Ecode, c.FullName, g.DesignationName, d.DepartmentName, l.STCode, l.LocationName, c.IsActive
+FROM chain c
+LEFT JOIN dbo.tblDesignation g ON g.DesignationId = c.DesignationId
+LEFT JOIN dbo.tblDepartment d  ON d.DepartmentId = c.DepartmentId
+LEFT JOIN dbo.tblLocation l    ON l.LocationId = c.LocationId
+ORDER BY c.EmployeeId, c.Lvl
+OPTION (MAXRECURSION 20)", P("@F", from.Date), P("@T", to.Date.AddDays(1)));
+            return Ok(new { status = true, data = new { requests, steps, hierarchy } });
         }
 
         // GET api/EmployeeMovement/Preview?ecode=V41797
@@ -245,6 +296,7 @@ ORDER BY s.RequestId, s.StepNo", P("@F", from.Date), P("@T", to.Date.AddDays(1))
         }
 
         // GET api/EmployeeMovement/DepartmentHod -- every active department with its HOD (Head Office approvals).
+        // The HR department can also have HOD 2 / HOD 3 (allowsMultipleHods); any one of them approves.
         [HttpGet("DepartmentHod")]
         public IActionResult GetDepartmentHods()
         {
@@ -256,36 +308,79 @@ LEFT JOIN dbo.tblDepartmentHOD h ON h.DepartmentId = d.DepartmentId AND h.IsActi
 OUTER APPLY (SELECT TOP 1 x.[FULL NAME], x.IsActive FROM dbo.tblEmployee x WHERE x.Ecode = h.HODEcode ORDER BY x.IsActive DESC) e
 WHERE ISNULL(d.isActive, 1) = 1 AND ISNULL(d.isDeleted, 0) = 0
 ORDER BY d.DepartmentName");
+            bool extraTable = HasAdditionalHodTable(conn, null);
+            var extras = extraTable
+                ? Query(conn, null, @"
+SELECT a.DepartmentId, a.Slot, a.HODEcode, e.[FULL NAME] AS HODName, e.IsActive AS HODActive
+FROM dbo.tblDepartmentHODAdditional a
+OUTER APPLY (SELECT TOP 1 x.[FULL NAME], x.IsActive FROM dbo.tblEmployee x WHERE x.Ecode = a.HODEcode ORDER BY x.IsActive DESC) e
+WHERE a.IsActive = 1")
+                : new List<Dictionary<string, object?>>();
+            foreach (var r in rows)
+            {
+                bool multi = extraTable && IsMultiHodDepartment(r["DepartmentName"] as string);
+                r["allowsMultipleHods"] = multi;
+                foreach (int slot in new[] { 2, 3 })
+                {
+                    var x = extras.FirstOrDefault(e => Convert.ToInt32(e["DepartmentId"]) == Convert.ToInt32(r["DepartmentId"]) && Convert.ToInt32(e["Slot"]) == slot);
+                    r[$"HOD{slot}Ecode"] = x?["HODEcode"];
+                    r[$"HOD{slot}Name"] = x?["HODName"];
+                    r[$"HOD{slot}Active"] = x?["HODActive"];
+                }
+            }
             return Ok(new { status = true, data = rows });
         }
 
-        // POST api/EmployeeMovement/DepartmentHod { departmentId, hodEcode } -- set / change the HOD
-        // (empty hodEcode = clear). HR / HR Head / admin. Updates in place; nothing is deleted.
+        // POST api/EmployeeMovement/DepartmentHod { departmentId, hodEcode, slot } -- set / change a HOD
+        // (empty hodEcode = clear). Slot 1 (default) = HOD 1; slot 2 / 3 = extra HODs, HR department only.
+        // HR / HR Head / admin. Updates in place; nothing is deleted.
         [HttpPost("DepartmentHod")]
         public IActionResult SetDepartmentHod([FromBody] EmployeeMovementDeptHodDto dto)
         {
             if (dto == null || dto.DepartmentId <= 0) return BadRequest(new { status = false, message = "Department is required." });
+            int slot = dto.Slot ?? 1;
+            if (slot < 1 || slot > MaxHods) return BadRequest(new { status = false, message = $"HOD slot must be 1 to {MaxHods}." });
             using var conn = Open();
             var caller = GetCaller(conn);
             if (!caller.CanSeeAll) return StatusCode(403, new { status = false, message = "Only HR / HR Head / admin can set department HODs." });
+
+            string table = "dbo.tblDepartmentHOD", slotFilter = string.Empty;
+            if (slot > 1)
+            {
+                string? deptName = Scalar(conn, null, "SELECT TOP 1 DepartmentName FROM dbo.tblDepartment WHERE DepartmentId = @D", P("@D", dto.DepartmentId)) as string;
+                if (!IsMultiHodDepartment(deptName))
+                    return BadRequest(new { status = false, message = "Only the HR department can have more than one HOD." });
+                if (!HasAdditionalHodTable(conn, null))
+                    return BadRequest(new { status = false, message = "HOD 2 / HOD 3 are not available yet -- run Create_tblDepartmentHODAdditional_20261123.sql first." });
+                table = "dbo.tblDepartmentHODAdditional";
+                slotFilter = " AND Slot = @Slot";
+            }
 
             string by = caller.EmployeeId.ToString();
             string ecode = (dto.HodEcode ?? string.Empty).Trim().ToUpperInvariant();
             if (ecode.Length == 0)
             {
-                Exec(conn, null, "UPDATE dbo.tblDepartmentHOD SET IsActive = 0, UpdatedOn = GETDATE(), UpdatedBy = @By WHERE DepartmentId = @D AND IsActive = 1",
-                    P("@By", by), P("@D", dto.DepartmentId));
-                return Ok(new { status = true, message = "HOD cleared." });
+                Exec(conn, null, $"UPDATE {table} SET IsActive = 0, UpdatedOn = GETDATE(), UpdatedBy = @By WHERE DepartmentId = @D AND IsActive = 1{slotFilter}",
+                    P("@By", by), P("@D", dto.DepartmentId), P("@Slot", slot));
+                return Ok(new { status = true, message = $"HOD {slot} cleared." });
             }
             var hod = Query(conn, null, "SELECT TOP 1 IsActive, IsDeleted, DateOfLeft FROM dbo.tblEmployee WHERE Ecode = @E ORDER BY IsActive DESC, EmployeeId DESC", P("@E", ecode)).FirstOrDefault();
             if (hod == null || !IsActiveEmployee(hod)) return BadRequest(new { status = false, message = $"{ecode} is not an active employee." });
+            if (DepartmentHodEcodes(conn, null, dto.DepartmentId).Where(x => x.slot != slot).Any(x => string.Equals(x.ecode, ecode, StringComparison.OrdinalIgnoreCase)))
+                return BadRequest(new { status = false, message = $"{ecode} is already a HOD of this department." });
 
-            int n = Exec(conn, null, "UPDATE dbo.tblDepartmentHOD SET HODEcode = @H, UpdatedOn = GETDATE(), UpdatedBy = @By WHERE DepartmentId = @D AND IsActive = 1",
-                P("@H", ecode), P("@By", by), P("@D", dto.DepartmentId));
+            int n = Exec(conn, null, $"UPDATE {table} SET HODEcode = @H, UpdatedOn = GETDATE(), UpdatedBy = @By WHERE DepartmentId = @D AND IsActive = 1{slotFilter}",
+                P("@H", ecode), P("@By", by), P("@D", dto.DepartmentId), P("@Slot", slot));
             if (n == 0)
-                Exec(conn, null, "INSERT INTO dbo.tblDepartmentHOD (DepartmentId, HODEcode, IsActive, CreatedOn, CreatedBy) VALUES (@D, @H, 1, GETDATE(), @By)",
-                    P("@D", dto.DepartmentId), P("@H", ecode), P("@By", by));
-            return Ok(new { status = true, message = $"HOD set to {ecode}." });
+            {
+                if (slot == 1)
+                    Exec(conn, null, "INSERT INTO dbo.tblDepartmentHOD (DepartmentId, HODEcode, IsActive, CreatedOn, CreatedBy) VALUES (@D, @H, 1, GETDATE(), @By)",
+                        P("@D", dto.DepartmentId), P("@H", ecode), P("@By", by));
+                else
+                    Exec(conn, null, "INSERT INTO dbo.tblDepartmentHODAdditional (DepartmentId, Slot, HODEcode, IsActive, CreatedOn, CreatedBy) VALUES (@D, @Slot, @H, 1, GETDATE(), @By)",
+                        P("@D", dto.DepartmentId), P("@Slot", slot), P("@H", ecode), P("@By", by));
+            }
+            return Ok(new { status = true, message = $"HOD {slot} set to {ecode}." });
         }
 
         // POST api/EmployeeMovement/SeatCheck -- BGT seat availability at a target store+dept+designation.
@@ -418,7 +513,7 @@ ORDER BY d.DepartmentName");
                 var (seat, seatOk, seatMsg) = EvaluateSeat(conn, null, curLoc, curDept, curDesg, tLoc, tDept, tDesg,
                     isDept ? dto.ToSubDepartmentId1 : curSd1, isDept ? dto.ToSubDepartmentId2 : curSd2, isDept ? dto.ToSubDepartmentId3 : curSd3);
                 seatJson = seat == null ? null : JsonSerializer.Serialize(seat);
-                if (!seatOk) warnings.Add(seatMsg + " HR Head cannot approve until this is fixed in the BGT Seat Master.");
+                if (!seatOk) warnings.Add(seatMsg + " HR Head can still approve; if no seat is vacant then, the employee will go to Excess.");
             }
 
             // BRD rule 3: payroll-impacting changes need an effective date before the payroll cut-off.
@@ -574,14 +669,32 @@ VALUES (@R, @No, @Code, @Name, @Type, @Role, @Ecode, @Status, @Remarks, CASE WHE
                 rows = Query(conn, null, "SELECT TOP 5000 * FROM (" + RequestSelect + ") x WHERE (@S IS NULL OR x.StatusId = @S) ORDER BY x.Id DESC",
                     P("@S", status));
             }
+            else if (scope == "approved" || scope == "rejected")
+            {
+                // Like the regularize page's Approved / Rejected tabs: HR / admin see every approved
+                // (incl. completed) or rejected request; anyone else sees the ones they acted on at
+                // any level, plus their own / raised requests that ended that way.
+                bool approved = scope == "approved";
+                string reqStatus = approved ? "1, 6" : "2";
+                string where = caller.CanSeeAll
+                    ? $" WHERE r.StatusId IN ({reqStatus})"
+                    : $@" WHERE EXISTS (SELECT 1 FROM dbo.tblEmployeeMovementStep s2 WHERE s2.RequestId = r.Id AND s2.ActionBy = @Ecode AND s2.StatusId = @StepStatus)
+                          OR ((r.CreatedBy = @By OR r.EmployeeId = @Emp) AND r.StatusId IN ({reqStatus}))";
+                rows = Query(conn, null, "SELECT TOP 5000 * FROM (" + RequestSelect + where + ") x ORDER BY x.Id DESC",
+                    P("@Ecode", caller.Ecode), P("@StepStatus", approved ? 1 : 2),
+                    P("@By", caller.EmployeeId.ToString()), P("@Emp", caller.EmployeeId));
+            }
             else
             {
                 rows = Query(conn, null, RequestSelect + " WHERE r.StatusId IN (1, 4) AND cs.Id IS NOT NULL ORDER BY r.Id",
-                    Array.Empty<SqlParameter>())
-                    .Where(r => CanActOnCurrentStep(caller, r)).ToList();
+                    Array.Empty<SqlParameter>());
+                AttachAltApprovers(conn, null, rows);
+                rows = rows.Where(r => CanActOnCurrentStep(caller, r)).ToList();
             }
 
+            if (scope != "pending") AttachAltApprovers(conn, null, rows);
             foreach (var r in rows) r["canAct"] = CanActOnCurrentStep(caller, r);
+            AttachSteps(conn, rows);
             return Ok(new { status = true, data = rows });
         }
 
@@ -597,6 +710,7 @@ VALUES (@R, @No, @Code, @Name, @Type, @Role, @Ecode, @Status, @Remarks, CASE WHE
             bool involved = caller.CanSeeAll
                 || Convert.ToString(req["CreatedBy"]) == caller.EmployeeId.ToString()
                 || Convert.ToInt64(req["EmployeeId"]) == caller.EmployeeId
+                || CanActOnCurrentStep(caller, req)
                 || Query(conn, null, "SELECT 1 AS x FROM dbo.tblEmployeeMovementStep WHERE RequestId = @R AND ApproverEcode = @E",
                        P("@R", id), P("@E", caller.Ecode)).Any();
             if (!involved) return StatusCode(403, new { status = false, message = "You are not part of this request." });
@@ -685,11 +799,15 @@ ORDER BY s.RequestId DESC, s.StepNo", P("@E", emp["EmployeeId"]));
             }
 
             // ---- approve: step-specific gates
+            string? seatNote = null;
             if (stepCode == "HR_HEAD")
             {
-                // BGT seat check for every movement type, at HR Head approval only.
-                var seatErr = RecheckSeat(conn, tx, req);
-                if (seatErr != null) return BadRequest(new { status = false, message = seatErr });
+                // BGT seat check at HR Head approval (01-Dec-2026): it no longer blocks the approval.
+                // Vacant seat in the target pool -> a seat number is allotted (BGTSEATAssignment row);
+                // no vacant seat -> the employee goes to EXCESS. Recorded on the request.
+                if (!HasSeatAllotColumns(conn, tx))
+                    return BadRequest(new { status = false, message = "BGT seat allotment is not set up yet -- run Alter_EmployeeMovementRequest_AddSeatAllot_20261201.sql first." });
+                seatNote = AllotSeat(conn, tx, req, actor);
             }
             if (stepCode == "HRBP")
             {
@@ -752,6 +870,7 @@ ORDER BY s.RequestId DESC, s.StepNo", P("@E", emp["EmployeeId"]));
                         : $"{req["RequestNo"]} approved, but the Employee Master could not be updated yet: {applyErr} It is retried automatically every day.";
                 }
             }
+            if (seatNote != null) message += " " + seatNote;
             tx.Commit();
             return Ok(new { status = true, message });
         }
@@ -965,7 +1084,9 @@ WHERE e.Ecode = @E AND e.IsActive = 1 ORDER BY e.EmployeeId DESC", P("@E", cur))
             return zm != null ? (zm, null) : (null, $"No Zonal Manager found above Cluster Manager {cm.ecode} -- check the reporting chain.");
         }
 
-        // HOD of a department (Head Office approvals), from tblDepartmentHOD.
+        // HOD of a department (Head Office approvals), from tblDepartmentHOD. For the HR department
+        // HOD 2 / HOD 3 (tblDepartmentHODAdditional) stand in when HOD 1 is not set or not active;
+        // whoever is named here, any active HOD of the department may act (see AttachAltApprovers).
         private static (string? ecode, string? error) DepartmentHod(SqlConnection conn, SqlTransaction? tx, int? departmentId)
         {
             var row = Query(conn, tx, @"
@@ -975,9 +1096,68 @@ OUTER APPLY (SELECT TOP 1 x.IsActive FROM dbo.tblEmployee x WHERE x.Ecode = h.HO
 WHERE d.DepartmentId = @D", P("@D", departmentId)).FirstOrDefault();
             if (row == null) return (null, "Employee has no department, so the HOD cannot be found.");
             string? hod = (row["HODEcode"] as string)?.Trim();
+            bool hodActive = row["HodActive"] is bool a && a;
+            if (!string.IsNullOrEmpty(hod) && hodActive) return (hod, null);
+
+            var stand_in = DepartmentHodEcodes(conn, tx, departmentId).FirstOrDefault(x => x.slot > 1 && x.active);
+            if (stand_in.ecode != null) return (stand_in.ecode, null);
             if (string.IsNullOrEmpty(hod)) return (null, $"Set the HOD for department {row["DepartmentName"]} in the Department HOD tab.");
-            if (!(row["HodActive"] is bool a && a)) return (null, $"The HOD of department {row["DepartmentName"]} ({hod}) is not active -- update it in the Department HOD tab.");
-            return (hod, null);
+            return (null, $"The HOD of department {row["DepartmentName"]} ({hod}) is not active -- update it in the Department HOD tab.");
+        }
+
+        // ---------------------------------------------------------------- multiple HODs (HR department)
+
+        private const int MaxHods = 3;
+        // Departments allowed HOD 2 / HOD 3 (by name, so the id may differ between dev and prod).
+        private static readonly HashSet<string> MultiHodDepartments = new(StringComparer.OrdinalIgnoreCase) { "HR" };
+        private static bool IsMultiHodDepartment(string? name) => name != null && MultiHodDepartments.Contains(name.Trim());
+
+        private static bool HasAdditionalHodTable(SqlConnection conn, SqlTransaction? tx) =>
+            Scalar(conn, tx, "SELECT OBJECT_ID('dbo.tblDepartmentHODAdditional', 'U')") is int;
+
+        // Every HOD set for a department: slot 1 from tblDepartmentHOD, slots 2-3 from the additional table.
+        private static List<(int slot, string? ecode, bool active)> DepartmentHodEcodes(SqlConnection conn, SqlTransaction? tx, int? departmentId)
+        {
+            var list = new List<(int, string?, bool)>();
+            if (departmentId == null) return list;
+            string sql = @"
+SELECT 1 AS Slot, h.HODEcode, e.IsActive FROM dbo.tblDepartmentHOD h
+OUTER APPLY (SELECT TOP 1 x.IsActive FROM dbo.tblEmployee x WHERE x.Ecode = h.HODEcode ORDER BY x.IsActive DESC) e
+WHERE h.DepartmentId = @D AND h.IsActive = 1";
+            if (HasAdditionalHodTable(conn, tx))
+                sql += @"
+UNION ALL
+SELECT a.Slot, a.HODEcode, e.IsActive FROM dbo.tblDepartmentHODAdditional a
+OUTER APPLY (SELECT TOP 1 x.IsActive FROM dbo.tblEmployee x WHERE x.Ecode = a.HODEcode ORDER BY x.IsActive DESC) e
+WHERE a.DepartmentId = @D AND a.IsActive = 1";
+            foreach (var r in Query(conn, tx, sql + " ORDER BY Slot", P("@D", departmentId)))
+                list.Add((Convert.ToInt32(r["Slot"]), (r["HODEcode"] as string)?.Trim().ToUpperInvariant(), r["IsActive"] is bool b && b));
+            return list;
+        }
+
+        // A Head Office Transferring / Receiving HOD step of a department with more than one HOD can be
+        // approved by ANY of its active HODs: adds "CurrentAltApprovers" (E-codes) and
+        // "CurrentAltApproverNames" ("NAME-ECODE") to each row whose current step is such a step.
+        private static void AttachAltApprovers(SqlConnection conn, SqlTransaction? tx, IEnumerable<Dictionary<string, object?>> rows)
+        {
+            var list = rows.Where(r => r != null && (r["CurrentStepCode"] as string) is "LOC_RELEASE" or "LOC_RECEIVE").ToList();
+            if (list.Count == 0 || !HasAdditionalHodTable(conn, tx)) return;
+            var cache = new Dictionary<int, List<(int slot, string? ecode, bool active)>>();
+            foreach (var r in list)
+            {
+                bool receive = (r["CurrentStepCode"] as string) == "LOC_RECEIVE";
+                string st = ((receive ? r["ToStCode"] : r["FromStCode"]) as string ?? string.Empty).Trim();
+                if (!st.StartsWith("RH", StringComparison.OrdinalIgnoreCase)) continue;   // store: Cluster Manager, single approver
+                int? dept = AsInt(receive && r["IsDeptChange"] is bool dc && dc ? r["ToDepartmentId"] : r["FromDepartmentId"]);
+                if (dept == null) continue;
+                if (!cache.TryGetValue(dept.Value, out var hods)) cache[dept.Value] = hods = DepartmentHodEcodes(conn, tx, dept);
+                var active = hods.Where(h => h.active && h.ecode != null).Select(h => h.ecode!).Distinct().ToList();
+                string appr = (r["CurrentApproverEcode"] as string ?? string.Empty).Trim().ToUpperInvariant();
+                if (active.Count < 2 || !hods.Any(h => h.ecode == appr)) continue;   // only when the step is with this department's HODs
+                r["CurrentAltApprovers"] = active;
+                r["CurrentAltApproverNames"] = string.Join(" / ", active.Select(e =>
+                    $"{string.Join(' ', (EmployeeName(conn, tx, e) ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries))}-{e}"));
+            }
         }
 
         // ---------------------------------------------------------------- rules
@@ -1000,7 +1180,10 @@ WHERE d.DepartmentId = @D", P("@D", departmentId)).FirstOrDefault();
             string type = (req["CurrentApproverType"] as string ?? string.Empty).ToUpperInvariant();
             if (type == "ROLE") return caller.Roles.Contains(NormRole(req["CurrentApproverRole"] as string));
             string appr = (req["CurrentApproverEcode"] as string ?? string.Empty).Trim();
-            return appr.Length > 0 && string.Equals(appr, caller.Ecode, StringComparison.OrdinalIgnoreCase);
+            if (appr.Length > 0 && string.Equals(appr, caller.Ecode, StringComparison.OrdinalIgnoreCase)) return true;
+            // HR department HOD step: any one of its HODs may act (AttachAltApprovers)
+            return req.TryGetValue("CurrentAltApprovers", out var alt) && alt is List<string> alts
+                && alts.Contains(caller.Ecode ?? string.Empty, StringComparer.OrdinalIgnoreCase);
         }
 
         private static bool CanCancel(Caller caller, Dictionary<string, object?> req)
@@ -1041,23 +1224,163 @@ WHERE d.DepartmentId = @D", P("@D", departmentId)).FirstOrDefault();
             return null;
         }
 
-        private static string? RecheckSeat(SqlConnection conn, SqlTransaction tx, Dictionary<string, object?> req)
+        private static class SeatAllot
+        {
+            public const string Allotted = "ALLOTTED";
+            public const string Excess = "EXCESS";
+            public const string NotRequired = "NOT REQUIRED";
+        }
+
+        private static bool HasSeatAllotColumns(SqlConnection conn, SqlTransaction? tx) =>
+            Scalar(conn, tx, "SELECT COL_LENGTH('dbo.tblEmployeeMovementRequest', 'SeatAssignmentId')") is not (null or DBNull);
+
+        // Latest BGTSEATAssignment seat of an employee at a store (null when none is recorded).
+        private static string? CurrentSeatNo(SqlConnection conn, SqlTransaction? tx, string ecode, string? stCode) =>
+            string.IsNullOrWhiteSpace(stCode) ? null
+            : Query(conn, tx, @"
+SELECT TOP 1 LTRIM(RTRIM(SEAT_MAS)) AS Seat FROM dbo.BGTSEATAssignment
+WHERE E_CODE = @E AND UPPER(LTRIM(RTRIM(LOC_CODE))) = UPPER(@St) AND ISNULL(LTRIM(RTRIM(SEAT_MAS)), '') <> ''
+ORDER BY Id DESC", P("@E", ecode), P("@St", stCode.Trim())).FirstOrDefault()?["Seat"] as string;
+
+        // BGT seat allotment at HR Head approval (never blocks the approval):
+        //  - seat pool (store + dept + designation) unchanged, or a temporary transfer -> NOT REQUIRED
+        //    (the employee keeps the current seat);
+        //  - target pool has a vacant budgeted seat -> ALLOTTED: a free seat number of that pool is
+        //    picked and an INSERT-only BGTSEATAssignment row (store, seat, ecode) is written;
+        //  - otherwise -> EXCESS.
+        // Vacant = budget seats - active employees in the pool - seats already allotted to other
+        // approved-but-not-yet-applied movement requests. A seat number is free when no active
+        // employee holds it (their latest BGTSEATAssignment row, at the store they are in now or
+        // are approved to move to) and no other approved request has it.
+        private static string AllotSeat(SqlConnection conn, SqlTransaction tx, Dictionary<string, object?> req, string by)
         {
             bool isLoc = Convert.ToBoolean(req["IsLocationChange"]), isDept = Convert.ToBoolean(req["IsDeptChange"]), isDesg = Convert.ToBoolean(req["IsDesignationChange"]);
+            bool isTempLoc = isLoc && string.Equals(req["LocationTransferType"] as string, TransferTypes.Temporary, StringComparison.OrdinalIgnoreCase);
             int? fLoc = AsInt(req["FromLocationId"]), fDept = AsInt(req["FromDepartmentId"]), fDesg = AsInt(req["FromDesignationId"]);
-            bool isTempLoc = string.Equals(req["LocationTransferType"] as string, TransferTypes.Temporary, StringComparison.OrdinalIgnoreCase);
-            // HR sheet: a temporary transfer needs no BGT check (the employee keeps the home seat).
-            if (isLoc && isTempLoc && !isDept && !isDesg && !Convert.ToBoolean(req["IsRMChange"])) return null;
             int tLoc = (isLoc && !isTempLoc ? AsInt(req["ToLocationId"]) : fLoc) ?? 0;   // temporary posting keeps the home seat
             int tDept = (isDept ? AsInt(req["ToDepartmentId"]) : fDept) ?? 0;
             int tDesg = (isDesg ? AsInt(req["ToDesignationId"]) : fDesg) ?? 0;
+            long reqId = Convert.ToInt64(req["Id"]);
+            string ecode = (req["Ecode"] as string ?? string.Empty).Trim();
+            string fromSt = (req["FromStCode"] as string ?? string.Empty).Trim();
 
-            var (seat, ok, msg) = EvaluateSeat(conn, tx, fLoc, fDept, fDesg, tLoc, tDept, tDesg,
-                AsInt(req[isDept ? "ToSubDepartmentId1" : "FromSubDepartmentId1"]), AsInt(req[isDept ? "ToSubDepartmentId2" : "FromSubDepartmentId2"]),
-                AsInt(req[isDept ? "ToSubDepartmentId3" : "FromSubDepartmentId3"]));
-            Exec(conn, tx, "UPDATE dbo.tblEmployeeMovementRequest SET SeatCheckJson = @J WHERE Id = @R",
-                P("@J", seat == null ? null : JsonSerializer.Serialize(seat)), P("@R", req["Id"]));
-            return ok ? null : $"BGT validation failed: {msg} Add / free a seat in the BGT Seat Master, or reject the request.";
+            string status, remarks;
+            string? seatNo = null;
+            int? assignId = null;
+
+            Dictionary<string, object?>? seat = null;
+            if (tLoc > 0 && tDept > 0 && tDesg > 0)
+            {
+                seat = RunSeatCheck(conn, tx, tLoc, tDept,
+                    AsInt(req[isDept ? "ToSubDepartmentId1" : "FromSubDepartmentId1"]), AsInt(req[isDept ? "ToSubDepartmentId2" : "FromSubDepartmentId2"]),
+                    AsInt(req[isDept ? "ToSubDepartmentId3" : "FromSubDepartmentId3"]), tDesg);
+                Exec(conn, tx, "UPDATE dbo.tblEmployeeMovementRequest SET SeatCheckJson = @J WHERE Id = @R",
+                    P("@J", seat == null ? null : JsonSerializer.Serialize(seat)), P("@R", reqId));
+            }
+
+            bool samePool = tLoc == fLoc && tDept == fDept && tDesg == fDesg;
+            int seatBudget = seat != null && seat.TryGetValue("SeatBudget", out var sb) && sb != null ? Convert.ToInt32(sb) : 0;
+            bool exempt = seat != null && seatBudget == 0 && seat.TryGetValue("IsAvailable", out var ia) && ia is bool iab && iab;
+
+            if (isTempLoc && !isDept && !isDesg)
+            {
+                status = SeatAllot.NotRequired;
+                seatNo = CurrentSeatNo(conn, tx, ecode, fromSt);
+                remarks = "Temporary transfer -- the employee keeps the home seat.";
+            }
+            else if (tLoc <= 0 || tDept <= 0 || tDesg <= 0)
+            {
+                status = SeatAllot.Excess;
+                remarks = "Store / department / designation is missing, so no BGT seat could be allotted.";
+            }
+            else if (samePool)
+            {
+                status = SeatAllot.NotRequired;
+                seatNo = CurrentSeatNo(conn, tx, ecode, fromSt);
+                remarks = "Same store / department / designation -- the employee keeps the current seat.";
+            }
+            else if (exempt)
+            {
+                status = SeatAllot.NotRequired;
+                remarks = (seat!["Message"] as string ?? "Store is exempt from the BGT budget.").Trim();
+            }
+            else
+            {
+                var pick = Query(conn, tx, @"
+DECLARE @St NVARCHAR(50) = (SELECT TOP 1 UPPER(LTRIM(RTRIM(STCode))) FROM dbo.tblLocation WHERE LocationId = @L);
+DECLARE @DStr VARCHAR(50) = CAST(@D AS VARCHAR(50)), @GStr VARCHAR(50) = CAST(@G AS VARCHAR(50));
+
+DECLARE @Pool TABLE (Seat VARCHAR(50) PRIMARY KEY);
+INSERT INTO @Pool (Seat)
+SELECT DISTINCT LTRIM(RTRIM(SEAT_MASTER_NO)) FROM dbo.BGTSEATMaster
+WHERE ISNULL(ACTIVE, 1) = 1 AND UPPER(LTRIM(RTRIM(LOC_CODE))) = @St AND DEPT_SNO = @DStr AND DESG_SNO = @GStr
+  AND ISNULL(LTRIM(RTRIM(SEAT_MASTER_NO)), '') <> '';
+
+DECLARE @Budget INT = (SELECT COUNT(*) FROM dbo.BGTSEATMaster
+                       WHERE ISNULL(ACTIVE, 1) = 1 AND UPPER(LTRIM(RTRIM(LOC_CODE))) = @St AND DEPT_SNO = @DStr AND DESG_SNO = @GStr);
+DECLARE @Occupied INT = (SELECT COUNT(*) FROM dbo.tblEmployee e
+                         JOIN dbo.tblLocation l ON l.LocationId = e.LocationId
+                         WHERE e.IsActive = 1 AND ISNULL(e.IsDeleted, 0) = 0 AND e.Ecode <> @E
+                           AND UPPER(LTRIM(RTRIM(l.STCode))) = @St AND e.DepartmentId = @D AND e.DesignationId = @G);
+DECLARE @InFlight INT = (SELECT COUNT(*) FROM dbo.tblEmployeeMovementRequest m
+                         WHERE m.Id <> @R AND m.StatusId = 1 AND m.SeatAllotStatus = 'ALLOTTED'
+                           AND m.SeatAllotNo IN (SELECT Seat FROM @Pool));
+
+SELECT @St AS StCode, @Budget AS Budget, @Occupied AS Occupied, @InFlight AS InFlight,
+       (SELECT TOP 1 p.Seat FROM @Pool p
+        WHERE NOT EXISTS (SELECT 1 FROM dbo.tblEmployeeMovementRequest m
+                          WHERE m.Id <> @R AND m.StatusId = 1 AND m.SeatAllotStatus = 'ALLOTTED' AND m.SeatAllotNo = p.Seat)
+          AND NOT EXISTS (
+                SELECT 1
+                FROM (SELECT a.E_CODE, LTRIM(RTRIM(a.SEAT_MAS)) AS SeatNo, UPPER(LTRIM(RTRIM(a.LOC_CODE))) AS LocCode,
+                             ROW_NUMBER() OVER (PARTITION BY a.E_CODE ORDER BY a.Id DESC) AS rn
+                      FROM dbo.BGTSEATAssignment a WHERE a.E_CODE IS NOT NULL) a
+                JOIN dbo.tblEmployee x ON x.Ecode = a.E_CODE AND x.IsActive = 1 AND ISNULL(x.IsDeleted, 0) = 0
+                LEFT JOIN dbo.tblLocation xl ON xl.LocationId = x.LocationId
+                WHERE a.rn = 1 AND a.SeatNo = p.Seat AND a.E_CODE <> @E
+                  AND (UPPER(LTRIM(RTRIM(xl.STCode))) = a.LocCode
+                       OR EXISTS (SELECT 1 FROM dbo.tblEmployeeMovementRequest m2
+                                  WHERE m2.Ecode = a.E_CODE AND m2.StatusId = 1 AND m2.SeatAllotNo = a.SeatNo)))
+        ORDER BY p.Seat) AS FreeSeat;",
+                    P("@L", tLoc), P("@D", tDept), P("@G", tDesg), P("@E", ecode), P("@R", reqId)).First();
+
+                string st = pick["StCode"] as string ?? string.Empty;
+                int budget = Convert.ToInt32(pick["Budget"]), occupied = Convert.ToInt32(pick["Occupied"]), inFlight = Convert.ToInt32(pick["InFlight"]);
+                string? free = pick["FreeSeat"] as string;
+                string numbers = $"budget {budget}, occupied {occupied}" + (inFlight > 0 ? $", allotted to other approved moves {inFlight}" : "");
+
+                if (budget - occupied - inFlight > 0 && !string.IsNullOrEmpty(free))
+                {
+                    seatNo = free;
+                    assignId = Convert.ToInt32(Scalar(conn, tx,
+                        "INSERT INTO dbo.BGTSEATAssignment (LOC_CODE, SEAT_MAS, E_CODE) OUTPUT INSERTED.Id VALUES (@St, @Seat, @E)",
+                        P("@St", st), P("@Seat", free), P("@E", ecode)));
+                    status = SeatAllot.Allotted;
+                    remarks = $"Vacant seat allotted at {st} ({numbers}).";
+                }
+                else
+                {
+                    status = SeatAllot.Excess;
+                    remarks = budget == 0
+                        ? $"No BGT seat is budgeted at {st} for this department / designation -- employee is in Excess."
+                        : budget - occupied - inFlight > 0
+                            ? $"Seats look vacant by count but every seat number at {st} is held ({numbers}) -- employee is in Excess."
+                            : $"No vacant BGT seat at {st} ({numbers}) -- employee is in Excess.";
+                }
+            }
+
+            Exec(conn, tx, @"
+UPDATE dbo.tblEmployeeMovementRequest
+SET SeatAllotStatus = @S, SeatAllotNo = @No, SeatAllotOn = GETDATE(), SeatAllotBy = @By,
+    SeatAllotRemarks = @Rem, SeatAssignmentId = @A
+WHERE Id = @R", P("@S", status), P("@No", seatNo), P("@By", by), P("@Rem", remarks), P("@A", assignId), P("@R", reqId));
+
+            return status switch
+            {
+                SeatAllot.Allotted => $"BGT seat {seatNo} allotted.",
+                SeatAllot.Excess => "No vacant BGT seat -- employee marked Excess.",
+                _ => "BGT seat: not required (" + remarks.TrimEnd('.') + ")."
+            };
         }
 
         // BGT rule for every movement type:
@@ -1133,6 +1456,7 @@ ORDER BY e.IsActive DESC, e.EmployeeId DESC", P("@E", ecode)).FirstOrDefault();
         // Request row with display names + its current (pending) step.
         private const string RequestSelect = @"
 SELECT r.*, e.[FULL NAME] AS EmployeeName,
+       ecl.STCode AS CurrentStCode, ecl.LocationName AS CurrentLocationName,
        fl.LocationName AS FromLocationName, fl.STCode AS FromStCode, tl.LocationName AS ToLocationName, tl.STCode AS ToStCode,
        fd.DepartmentName AS FromDepartmentName, td.DepartmentName AS ToDepartmentName,
        fs1.SubDepartmentName AS FromSubDepartment1Name, ts1.SubDepartmentName AS ToSubDepartment1Name,
@@ -1146,6 +1470,7 @@ SELECT r.*, e.[FULL NAME] AS EmployeeName,
        ca.FullName AS CurrentApproverName
 FROM dbo.tblEmployeeMovementRequest r
 JOIN dbo.tblEmployee e             ON e.EmployeeId = r.EmployeeId
+LEFT JOIN dbo.tblLocation ecl      ON ecl.LocationId = e.LocationId
 LEFT JOIN dbo.tblLocation fl       ON fl.LocationId = r.FromLocationId
 LEFT JOIN dbo.tblLocation tl       ON tl.LocationId = r.ToLocationId
 LEFT JOIN dbo.tblDepartment fd     ON fd.DepartmentId = r.FromDepartmentId
@@ -1164,8 +1489,29 @@ OUTER APPLY (SELECT TOP 1 x.[FULL NAME] AS FullName, x.Ecode FROM dbo.tblEmploye
 OUTER APPLY (SELECT TOP 1 s.* FROM dbo.tblEmployeeMovementStep s WHERE s.RequestId = r.Id AND s.StatusId = 4 ORDER BY s.StepNo) cs
 OUTER APPLY (SELECT TOP 1 x.[FULL NAME] AS FullName FROM dbo.tblEmployee x WHERE x.Ecode = cs.ApproverEcode ORDER BY x.IsActive DESC) ca";
 
-        private static Dictionary<string, object?>? LoadRequest(SqlConnection conn, SqlTransaction? tx, long id) =>
-            Query(conn, tx, RequestSelect + " WHERE r.Id = @Id", P("@Id", id)).FirstOrDefault();
+        private static Dictionary<string, object?>? LoadRequest(SqlConnection conn, SqlTransaction? tx, long id)
+        {
+            var req = Query(conn, tx, RequestSelect + " WHERE r.Id = @Id", P("@Id", id)).FirstOrDefault();
+            if (req != null) AttachAltApprovers(conn, tx, new[] { req });
+            return req;
+        }
+
+        // Every list row gets its approval steps (one query for the whole list) so the page can show
+        // each level's status / approver / remarks as columns.
+        private static void AttachSteps(SqlConnection conn, List<Dictionary<string, object?>> rows)
+        {
+            if (rows.Count == 0) return;
+            var steps = Query(conn, null, @"
+SELECT s.RequestId, s.StepNo, s.StepCode, s.StepName, s.ApproverEcode, a.FullName AS ApproverName,
+       s.StatusId, s.ActionBy, s.ActionByName, s.ActionOn, s.Remarks
+FROM dbo.tblEmployeeMovementStep s
+JOIN (SELECT CAST(value AS bigint) AS Id FROM STRING_SPLIT(@Ids, ',')) ids ON ids.Id = s.RequestId
+OUTER APPLY (SELECT TOP 1 x.[FULL NAME] AS FullName FROM dbo.tblEmployee x WHERE x.Ecode = s.ApproverEcode ORDER BY x.IsActive DESC) a
+ORDER BY s.RequestId, s.StepNo", P("@Ids", string.Join(",", rows.Select(r => Convert.ToInt64(r["Id"])))));
+            var byReq = steps.GroupBy(s => Convert.ToInt64(s["RequestId"])).ToDictionary(g => g.Key, g => g.ToList());
+            foreach (var r in rows)
+                r["steps"] = byReq.TryGetValue(Convert.ToInt64(r["Id"]), out var list) ? list : new List<Dictionary<string, object?>>();
+        }
 
         private static List<Dictionary<string, object?>> LoadSteps(SqlConnection conn, SqlTransaction? tx, long id) =>
             Query(conn, tx, @"

@@ -184,6 +184,29 @@ namespace HRMSAPI.Controllers
             });
         }
 
+        /// <summary>
+        /// Salary Consolidate report (DataV2 report 483) as Excel.
+        /// salaryMonth like "Nov-26"; omit for the latest salary month.
+        /// </summary>
+        [HttpGet("ExportConsolidateSalaryToExcel"), RequirePageAccess("/salary_recal")]   // button lives on the Salary Recalculate page
+        public async Task<IActionResult> ExportConsolidateSalaryToExcel([FromQuery] string salaryMonth = null)
+        {
+            if (!string.IsNullOrWhiteSpace(salaryMonth) &&
+                !System.Text.RegularExpressions.Regex.IsMatch(salaryMonth.Trim(), @"^[A-Za-z]{3}-\d{2}$"))
+            {
+                return BadRequest(new ApiFetchAndResponse { Status = false, Message = "salaryMonth must look like 'Nov-26'." });
+            }
+            try
+            {
+                var bytes = await _viewService.ExportConsolidateSalaryToExcelAsync(salaryMonth);
+                return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Salary_Consolidate_Data.xlsx");
+            }
+            catch (System.Exception ex)
+            {
+                return BadRequest(new ApiFetchAndResponse { Status = false, Message = ex.Message });
+            }
+        }
+
         [HttpGet("GetSalaryFormat"), RequirePageAccess("/salary")]
         public async Task<IActionResult> GetSalaryFormat([FromQuery] string ecode = null, [FromQuery] bool asExcel = false, [FromQuery] int page = 1, [FromQuery] int pageSize = 20)
         {

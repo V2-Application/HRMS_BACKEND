@@ -43,6 +43,9 @@ namespace HRMSAPI.DTO
         
         // Proof file path (relative to wwwroot)
         [MaxLength(500)] public string? ProofPath { get; set; }
+
+        // Employee's remark typed on Clock In / Clock Out (AttendanceRecord.EmployeeRemarks)
+        [MaxLength(500)] public string? EmployeeRemarks { get; set; }
     }
     public class OfficeLocation
     {

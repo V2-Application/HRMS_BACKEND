@@ -1504,8 +1504,10 @@ WHERE EXISTS (
             };
         }
 
-        public async Task<AttendanceRecordGeo> GeoLocationAttendanceWithProc(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address, IFormFile? proofFile = null)
+        public async Task<AttendanceRecordGeo> GeoLocationAttendanceWithProc(string employeeCode, PunchType type, decimal lat, decimal lon, string? device, string? ip, string? address, IFormFile? proofFile = null, string? employeeRemarks = null)
         {
+            employeeRemarks = string.IsNullOrWhiteSpace(employeeRemarks) ? null : employeeRemarks.Trim();
+            if (employeeRemarks?.Length > 500) employeeRemarks = employeeRemarks[..500];
             try
             {
                 // First, get employee details and validate
@@ -1609,6 +1611,24 @@ WHERE EXISTS (
                             insertedId = id;
                         }
                     }
+
+                    // Employee's Clock In / Clock Out remark. Kept out of sp_InsertAttendanceRecord
+                    // (old proc left untouched) and out of AttendanceRecord.Remarks (that column is the
+                    // approver's remark, overwritten at approval). Written by the new punch Id; skipped
+                    // while the EmployeeRemarks column has not been added on this database yet.
+                    if (insertedId > 0 && employeeRemarks != null)
+                    {
+                        using var remCmd = connection.CreateCommand();
+                        remCmd.CommandText =
+                            "IF COL_LENGTH('dbo.AttendanceRecord','EmployeeRemarks') IS NOT NULL " +
+                            "EXEC sp_executesql N'UPDATE dbo.AttendanceRecord SET EmployeeRemarks = @r WHERE Id = @id AND EmployeeId = @emp', " +
+                            "N'@r NVARCHAR(500), @id INT, @emp BIGINT', @r = @r, @id = @id, @emp = @emp;";
+                        remCmd.CommandType = CommandType.Text;
+                        remCmd.Parameters.Add(new SqlParameter("@r", SqlDbType.NVarChar, 500) { Value = employeeRemarks });
+                        remCmd.Parameters.Add(new SqlParameter("@id", SqlDbType.Int) { Value = insertedId });
+                        remCmd.Parameters.Add(new SqlParameter("@emp", SqlDbType.BigInt) { Value = emp.EmployeeId });
+                        await remCmd.ExecuteNonQueryAsync();
+                    }
                 }
 
                 return new AttendanceRecordGeo
@@ -1624,6 +1644,7 @@ WHERE EXISTS (
                     ClientIp = ip,
                     Address = address,
                     ProofPath = proofPath,
+                    EmployeeRemarks = employeeRemarks,
                 };
             }
             catch (SqlException ex)
@@ -1646,6 +1667,71 @@ WHERE EXISTS (
                 throw;
             }
         }
+        /// <summary>
+        /// Geofence punches (AttendanceRecord) for the given employees -- by EmployeeId or by Ecode --
+        /// between two dates inclusive (CONVERT(DATE, PunchTimeUtc), same bucketing as the geo procs).
+        /// EmployeeRemarks comes back NULL while that column does not exist on this database.
+        /// The connection must already be open with no active reader.
+        /// </summary>
+        private static async Task<List<(long EmployeeId, GeoPunchExportDto Punch, DateTime PunchTime, string? EmployeeRemarks)>> LoadGeoPunchesCoreAsync(
+            DbConnection conn, IEnumerable<long>? employeeIds, IEnumerable<string>? ecodes,
+            DateTime fromDate, DateTime toDate, CancellationToken ct)
+        {
+            var result = new List<(long, GeoPunchExportDto, DateTime, string?)>();
+            var idCsv = employeeIds == null ? null : string.Join(",", employeeIds.Distinct());
+            var ecodeCsv = ecodes == null ? null : string.Join(",", ecodes.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim()).Distinct(StringComparer.OrdinalIgnoreCase));
+            if (string.IsNullOrEmpty(idCsv) && string.IsNullOrEmpty(ecodeCsv)) return result;
+
+            bool hasRemarksCol;
+            await using (var chk = conn.CreateCommand())
+            {
+                chk.CommandText = "SELECT CASE WHEN COL_LENGTH('dbo.AttendanceRecord','EmployeeRemarks') IS NULL THEN 0 ELSE 1 END";
+                hasRemarksCol = Convert.ToInt32(await chk.ExecuteScalarAsync(ct)) == 1;
+            }
+
+            await using var cmd = conn.CreateCommand();
+            var filter = !string.IsNullOrEmpty(idCsv)
+                ? "a.EmployeeId IN (SELECT TRY_CAST(value AS BIGINT) FROM STRING_SPLIT(@ids, ','))"
+                : "e.Ecode IN (SELECT LTRIM(RTRIM(value)) FROM STRING_SPLIT(@ecodes, ','))";
+            cmd.CommandText = $@"
+SELECT a.EmployeeId, e.Ecode, a.PunchTimeUtc, a.PunchType, a.Latitude, a.Longitude, a.Address, a.WithinGeofence,
+       {(hasRemarksCol ? "a.EmployeeRemarks" : "CAST(NULL AS NVARCHAR(500))")} AS EmployeeRemarks
+FROM dbo.AttendanceRecord a WITH (NOLOCK)
+JOIN dbo.tblEmployee e WITH (NOLOCK) ON e.EmployeeId = a.EmployeeId
+WHERE {filter}
+  AND CONVERT(DATE, a.PunchTimeUtc) BETWEEN @from AND @to
+ORDER BY e.Ecode, a.PunchTimeUtc;";
+            cmd.CommandType = CommandType.Text;
+            cmd.Parameters.Add(new SqlParameter("@ids", SqlDbType.NVarChar, -1) { Value = (object?)idCsv ?? DBNull.Value });
+            cmd.Parameters.Add(new SqlParameter("@ecodes", SqlDbType.NVarChar, -1) { Value = (object?)ecodeCsv ?? DBNull.Value });
+            cmd.Parameters.Add(new SqlParameter("@from", SqlDbType.Date) { Value = fromDate.Date });
+            cmd.Parameters.Add(new SqlParameter("@to", SqlDbType.Date) { Value = toDate.Date });
+
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                var p = new GeoPunchExportDto
+                {
+                    Ecode = r.IsDBNull(1) ? string.Empty : r.GetString(1),
+                    PunchTime = r.GetDateTime(2),
+                    PunchType = r.IsDBNull(3) ? 0 : r.GetInt32(3),
+                    Latitude = r.IsDBNull(4) ? null : r.GetDecimal(4),
+                    Longitude = r.IsDBNull(5) ? null : r.GetDecimal(5),
+                    Address = r.IsDBNull(6) ? null : r.GetString(6),
+                    WithinGeofence = !r.IsDBNull(7) && r.GetBoolean(7),
+                    EmployeeRemarks = r.IsDBNull(8) ? null : r.GetString(8),
+                };
+                result.Add((r.GetInt64(0), p, p.PunchTime, p.EmployeeRemarks));
+            }
+            return result;
+        }
+
+        private static async Task<List<(long EmployeeId, DateTime PunchTime, string? EmployeeRemarks)>> LoadGeoPunchesAsync(
+            DbConnection conn, IEnumerable<long>? employeeIds, IEnumerable<string>? ecodes,
+            DateTime fromDate, DateTime toDate, CancellationToken ct)
+            => (await LoadGeoPunchesCoreAsync(conn, employeeIds, ecodes, fromDate, toDate, ct))
+                .Select(x => (x.EmployeeId, x.PunchTime, x.EmployeeRemarks)).ToList();
+
         public async Task<(tblLocation office, int radiusMeters)?> GetActiveOfficeAsync(
         tblEmployee emp,
         CancellationToken ct = default)
@@ -1879,6 +1965,24 @@ WHERE EXISTS (
                         ProofPath = proof
                     });
                 }
+            }
+
+            // Employee's Clock In / Clock Out remark (AttendanceRecord.EmployeeRemarks). The proc is
+            // left untouched, so attach it here, matched on (EmployeeId, PunchTimeUtc) -- the proc's
+            // detail rows carry the raw PunchTimeUtc.
+            await reader.DisposeAsync();
+            var allDetails = summaries.Where(s => s.Details != null).SelectMany(s => s.Details!).ToList();
+            if (allDetails.Count > 0)
+            {
+                var punches = await LoadGeoPunchesAsync(conn,
+                    allDetails.Select(d => d.EmployeeId).Distinct(), null,
+                    allDetails.Min(d => d.PunchTimeUtc).Date, allDetails.Max(d => d.PunchTimeUtc).Date, ct);
+                var remarkByPunch = punches
+                    .Where(p => p.EmployeeRemarks != null)
+                    .GroupBy(p => (p.EmployeeId, p.PunchTime))
+                    .ToDictionary(g => g.Key, g => g.First().EmployeeRemarks);
+                foreach (var d in allDetails)
+                    if (remarkByPunch.TryGetValue((d.EmployeeId, d.PunchTimeUtc), out var er)) d.EmployeeRemarks = er;
             }
 
             // The SP repeats @TotalRecords on every row of result-set #1; we captured it
@@ -4497,6 +4601,34 @@ ORDER BY UserID ASC, PDate ASC;";
                 return urls;
             }
 
+            // Punch-level data for the report (24-Nov-2026): date + time, coordinates, location
+            // (address captured at the punch) and the employee's Clock In / Clock Out remark.
+            // One query for every employee in the export, then grouped per (Ecode, PunchDate).
+            var punchesByDay = new Dictionary<(string, DateTime), List<GeoPunchExportDto>>();
+            if (rows.Count > 0)
+            {
+                var punchRows = await LoadGeoPunchesCoreAsync(conn, null, rows.Select(r => r.Ecode ?? ""), startDate, endDate, ct);
+                foreach (var g in punchRows.Select(x => x.Punch)
+                             .GroupBy(p => (p.Ecode.ToUpperInvariant(), p.PunchTime.Date)))
+                    punchesByDay[g.Key] = g.OrderBy(p => p.PunchTime).ToList();
+            }
+            List<GeoPunchExportDto> PunchesOf(GeoAttendanceExportDto r) =>
+                punchesByDay.TryGetValue(((r.Ecode ?? "").ToUpperInvariant(), r.PunchDate.Date), out var l) ? l : new List<GeoPunchExportDto>();
+            static string Coords(GeoPunchExportDto? p) =>
+                p?.Latitude == null || p.Longitude == null ? "" : $"{p.Latitude.Value:0.######}, {p.Longitude.Value:0.######}";
+            static string MapUrl(GeoPunchExportDto p) =>
+                $"https://www.google.com/maps?q={p.Latitude!.Value.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)},{p.Longitude!.Value.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)}";
+            static string GeoText(GeoPunchExportDto? p) => p == null ? "" : p.WithinGeofence ? "Inside" : "Outside";
+            static string TypeText(int t) => t == 1 ? "Clock In" : t == 2 ? "Clock Out" : t.ToString();
+            void SetCoords(IXLCell cell, GeoPunchExportDto? p)
+            {
+                cell.Value = Coords(p);
+                if (p?.Latitude == null || p.Longitude == null) return;
+                cell.SetHyperlink(new XLHyperlink(MapUrl(p)));
+                cell.Style.Font.FontColor = XLColor.Blue;
+                cell.Style.Font.Underline = XLFontUnderlineValues.Single;
+            }
+
             // Excel allows only one hyperlink per cell, so a punch day with several
             // proofs gets one column per file -- every URL stays clickable. Width is
             // driven by the widest row in this result set (observed max 5), capped so a
@@ -4517,6 +4649,8 @@ ORDER BY UserID ASC, PDate ASC;";
                 "RM Ecode", "Reporting Manager",
                 "Punch Date", "Punch Count", "Punch In Count", "Punch Out Count",
                 "First Punch (UTC)", "Last Punch (UTC)",
+                "Clock In Date & Time", "Clock In Coordinates", "Clock In Location (Address)", "Clock In Geofence", "Clock In Remarks",
+                "Clock Out Date & Time", "Clock Out Coordinates", "Clock Out Location (Address)", "Clock Out Geofence", "Clock Out Remarks",
                 "Manager Status", "Manager Approver", "Manager Approved On", "Manager Remarks",
                 "Master Status", "Master Approver", "Master Approved On", "Master Remarks",
                 "Final Status"
@@ -4561,6 +4695,18 @@ ORDER BY UserID ASC, PDate ASC;";
                 ws.Cell(row, c++).Value = r.PunchOutCount;
                 ws.Cell(row, c++).Value = r.FirstPunchUtc.HasValue ? r.FirstPunchUtc.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
                 ws.Cell(row, c++).Value = r.LastPunchUtc.HasValue ? r.LastPunchUtc.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
+                // first Clock In and last Clock Out of the day
+                var dayPunches = PunchesOf(r);
+                var firstIn = dayPunches.FirstOrDefault(p => p.PunchType == 1);
+                var lastOut = dayPunches.LastOrDefault(p => p.PunchType == 2);
+                foreach (var p in new[] { firstIn, lastOut })
+                {
+                    ws.Cell(row, c++).Value = p == null ? "" : p.PunchTime.ToString("yyyy-MM-dd HH:mm:ss");
+                    SetCoords(ws.Cell(row, c++), p);
+                    ws.Cell(row, c++).Value = p?.Address ?? "";
+                    ws.Cell(row, c++).Value = GeoText(p);
+                    ws.Cell(row, c++).Value = p?.EmployeeRemarks ?? "";
+                }
                 ws.Cell(row, c++).Value = r.ManagerStatus ?? "";
                 ws.Cell(row, c++).Value = r.ManagerApproverId ?? "";
                 ws.Cell(row, c++).Value = r.ManagerApprovalOn.HasValue ? r.ManagerApprovalOn.Value.ToString("yyyy-MM-dd HH:mm:ss") : "";
@@ -4605,6 +4751,54 @@ ORDER BY UserID ASC, PDate ASC;";
                 var col = ws.Column(firstProofColumn + p);
                 col.Width = Math.Min(col.Width, 60);
             }
+            // keep the long address columns readable
+            for (int h = 0; h < headers.Count; h++)
+                if (headers[h].Contains("(Address)")) ws.Column(h + 1).Width = Math.Min(ws.Column(h + 1).Width, 60);
+
+            // ---------- Sheet 2: every punch (Clock In / Clock Out) of the exported days ----------
+            var ps = workbook.Worksheets.Add("Punch Details");
+            var pHeaders = new[]
+            {
+                "Ecode", "Employee Name", "Department", "Designation", "ST Code", "Location Name",
+                "Punch Date", "Punch Time", "Punch Type",
+                "Latitude", "Longitude", "Coordinates (Map)", "Punch Location (Address)", "Geofence",
+                "Employee Remarks", "Final Status"
+            };
+            for (int i = 0; i < pHeaders.Length; i++)
+            {
+                ps.Cell(1, i + 1).Value = pHeaders[i];
+                ps.Cell(1, i + 1).Style.Font.Bold = true;
+                ps.Cell(1, i + 1).Style.Fill.BackgroundColor = XLColor.LightGray;
+            }
+            var pRow = 2;
+            foreach (var r in rows)
+            {
+                foreach (var p in PunchesOf(r))
+                {
+                    var c = 1;
+                    ps.Cell(pRow, c++).Value = r.Ecode ?? "";
+                    ps.Cell(pRow, c++).Value = r.EmployeeName ?? "";
+                    ps.Cell(pRow, c++).Value = r.DepartmentName ?? "";
+                    ps.Cell(pRow, c++).Value = r.DesignationName ?? "";
+                    ps.Cell(pRow, c++).Value = r.STCode ?? "";
+                    ps.Cell(pRow, c++).Value = r.LocationName ?? "";
+                    ps.Cell(pRow, c++).Value = p.PunchTime.ToString("yyyy-MM-dd");
+                    ps.Cell(pRow, c++).Value = p.PunchTime.ToString("HH:mm:ss");
+                    ps.Cell(pRow, c++).Value = TypeText(p.PunchType);
+                    ps.Cell(pRow, c++).Value = p.Latitude.HasValue ? (double)p.Latitude.Value : "";
+                    ps.Cell(pRow, c++).Value = p.Longitude.HasValue ? (double)p.Longitude.Value : "";
+                    SetCoords(ps.Cell(pRow, c++), p);
+                    ps.Cell(pRow, c++).Value = p.Address ?? "";
+                    ps.Cell(pRow, c++).Value = GeoText(p);
+                    ps.Cell(pRow, c++).Value = p.EmployeeRemarks ?? "";
+                    ps.Cell(pRow, c++).Value = r.FinalStatus ?? "";
+                    pRow++;
+                }
+            }
+            ps.ColumnsUsed().AdjustToContents();
+            ps.Column(13).Width = Math.Min(ps.Column(13).Width, 70);
+            ps.Column(15).Width = Math.Min(ps.Column(15).Width, 60);
+            ps.SheetView.FreezeRows(1);
 
             using var stream = new MemoryStream();
             workbook.SaveAs(stream);

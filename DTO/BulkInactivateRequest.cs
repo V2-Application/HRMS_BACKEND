@@ -12,6 +12,12 @@ namespace HRMSAPI.DTO
         public int? reasonid { get; set; }
 
         public DateTime? LeavingDate { get; set; }
+        /// <summary>
+        /// Optional per-employee Date of Leaving from the Bulk Inactivate sheet (column B), as JSON
+        /// {"V12345":"2026-11-10", ...}. An Ecode with a date gets that DOL in the employee master;
+        /// an Ecode without one keeps the existing logic (sp_GetEmployeeEffectiveLeavingDate, else LeavingDate).
+        /// </summary>
+        public string? DolByEcodeJson { get; set; }
         public string? Remarks { get; set; }
         public string? LastUpdatedBy { get; set; }
 

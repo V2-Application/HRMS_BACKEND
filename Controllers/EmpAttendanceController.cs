@@ -643,10 +643,17 @@ namespace HRMSAPI.Controllers
         [HttpPost("GeoLocationAttendance"), Authorize]
         public async Task<IActionResult> GeoLocationAttendancePunch([FromForm] PunchDto dto)
         {
+            // 24-Nov-2026: a remark is mandatory on every Clock In / Clock Out.
+            var remarks = (dto.Remarks ?? string.Empty).Trim();
+            if (remarks.Length < 3)
+                return BadRequest(new { success = false, error = "Remarks are required (at least 3 characters) to Clock In / Clock Out." });
+            if (remarks.Length > 500)
+                return BadRequest(new { success = false, error = "Remarks can be at most 500 characters." });
+
             try
             {
                 //var rec = await _service.GeoLocationAttendance(dto.EmployeeCode, dto.Type, dto.Lat, dto.Lon, dto.Device, HttpContext.Connection.RemoteIpAddress?.ToString(), dto.Address);
-                var rec = await _service.GeoLocationAttendanceWithProc(dto.EmployeeCode, dto.Type, dto.Lat, dto.Lon, dto.Device, HttpContext.Connection.RemoteIpAddress?.ToString(), dto.Address, dto.Proof);
+                var rec = await _service.GeoLocationAttendanceWithProc(dto.EmployeeCode, dto.Type, dto.Lat, dto.Lon, dto.Device, HttpContext.Connection.RemoteIpAddress?.ToString(), dto.Address, dto.Proof, remarks);
                 return Ok(new
                 {
                     success = true,
@@ -658,7 +665,8 @@ namespace HRMSAPI.Controllers
                     rec.Longitude,
                     rec.EmployeeId,
                     rec.Address,
-                    rec.ProofPath
+                    rec.ProofPath,
+                    rec.EmployeeRemarks
                 });
             }
             catch (Exception ex)

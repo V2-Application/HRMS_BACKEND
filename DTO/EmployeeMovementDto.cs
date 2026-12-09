@@ -51,5 +51,7 @@ namespace HRMSAPI.DTO
         public int DepartmentId { get; set; }
         /// <summary>HOD E-code; empty clears the department's HOD.</summary>
         public string? HodEcode { get; set; }
+        /// <summary>1 (default) = HOD 1; 2 / 3 = additional HODs, allowed for the HR department only.</summary>
+        public int? Slot { get; set; }
     }
 }

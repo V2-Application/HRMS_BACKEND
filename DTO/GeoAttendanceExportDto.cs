@@ -35,4 +35,17 @@ namespace HRMSAPI.DTO
         /// </summary>
         public string? ProofPaths { get; set; }
     }
+
+    /// <summary>One geofence punch (Clock In / Clock Out) for the export's punch-level columns and sheet.</summary>
+    public class GeoPunchExportDto
+    {
+        public string Ecode { get; set; } = string.Empty;
+        public DateTime PunchTime { get; set; }
+        public int PunchType { get; set; }              // 1 = Clock In, 2 = Clock Out
+        public decimal? Latitude { get; set; }
+        public decimal? Longitude { get; set; }
+        public string? Address { get; set; }
+        public bool WithinGeofence { get; set; }
+        public string? EmployeeRemarks { get; set; }
+    }
 }

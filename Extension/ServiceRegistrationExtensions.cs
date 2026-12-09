@@ -78,6 +78,11 @@ namespace HRMSAPI.Extensions
                     };
                 });
 
+            // NOC Review: AI check queue + background worker (see Controllers/NocReviewController.cs)
+            services.AddSingleton<HRMSAPI.Services.NocReview.NocReviewAi>();
+            services.AddSingleton<HRMSAPI.Services.NocReview.NocReviewQueue>();
+            services.AddHostedService<HRMSAPI.Services.NocReview.NocReviewWorker>();
+
             // Service Registrations
             services.AddScoped<IAuthService, AuthService>();
             services.AddScoped<ICandidateService, CandidateService>();

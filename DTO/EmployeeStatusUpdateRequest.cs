@@ -14,6 +14,12 @@
     public class EmployeeStatusUpdateWithReasonAndAttachmentRequest  : EmployeeStatusUpdateRequest { 
         public int? reasonid { get; set; }
         public List<IFormFile>? inactiveattachment { get; set; }
+        /// <summary>
+        /// Optional Date of Leaving typed in the inactivation popup. When given it becomes
+        /// tblEmployee.DateOfLeft; when empty the existing sp_GetEmployeeEffectiveLeavingDate logic runs.
+        /// (Separate from leavingDate, which the old page always posts as a dummy 2025-01-01.)
+        /// </summary>
+        public DateTime? dateOfLeaving { get; set; }
     }
 
 }

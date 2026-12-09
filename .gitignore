@@ -97,3 +97,6 @@ __pycache__/
 # Build output files
 build_error.txt
 build_output.txt
+
+# Sandbox.co.in bank-verification API keys (dev only) - never commit
+appsettings.Development.json
