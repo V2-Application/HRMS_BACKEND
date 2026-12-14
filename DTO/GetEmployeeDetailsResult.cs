@@ -103,6 +103,11 @@
         public string ResignationTypeName { get; set; }
         public DateTime? DateOfLeft { get; set; }
 
+        // Inactive employees only: the option HR picked when separating / inactivating
+        // (Resignation / Absconding / Blacklist / Termination) and its reason. See InactivationTypeSql.
+        public string? SeparationType { get; set; }
+        public string? SeparationReason { get; set; }
+
         // Bank details
         public string BankName { get; set; }
         public string AccountNumber { get; set; }

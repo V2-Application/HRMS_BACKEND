@@ -1,4 +1,5 @@
 using ClosedXML.Excel;
+using HRMSAPI.Extension;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
@@ -88,8 +89,138 @@ namespace HRMSAPI.Controllers
                 new { key = "leave-availed-gt4", name = "Location-Employee Leave Availed > 4 Days Gap Report", category = "Manual / GF & Leave" },
                 new { key = "lm-vs-tm-gross-gap", name = "Location-Employee LM vs TM Gross Salary Gap Report", category = "LM vs TM (Salary/Loc)" },
                 new { key = "emp-loc-change-lm-vs-tm", name = "Employee Location Change LM vs TM Gap Report", category = "LM vs TM (Salary/Loc)" },
+                new { key = "dv2-attendance-summary", name = "Attendance Summary Report (Location-wise)", category = DataV2Category },
+                new { key = "dv2-month-wise", name = "Month-wise Attendance Report (Employee-wise)", category = DataV2Category },
+                new { key = "dv2-day-wise", name = "Day-wise Attendance Summary", category = DataV2Category },
+                new { key = "dv2-punches-range", name = "Attendance Punches Range Report", category = DataV2Category },
             };
             return Ok(list);
+        }
+
+        // ------------------------------------------------------------------------------------------
+        // Daily attendance reports that live in DataV2 (192.168.151.28 default instance).
+        // HRMS does NOT keep a copy: it EXECs the DataV2 procs as they are through the linked server
+        // [192.168.151.28] (RPC Out enabled), so any change made to a proc in DataV2 shows up here
+        // automatically. The procs take no parameters - they always cover the 26th..yesterday cycle.
+        // ------------------------------------------------------------------------------------------
+        private const string DataV2Category = "Daily Attendance (DataV2)";
+        private const string DataV2LinkedServer = "[192.168.151.28].DataV2.dbo.";
+
+        // report key -> (DataV2 proc name, sheet name, file prefix)
+        private static readonly Dictionary<string, (string Proc, string Sheet, string FilePrefix)> DataV2Reports =
+            new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["dv2-attendance-summary"] = ("USP_ATTENDANCE_SUMMARY_RPT", "ATTENDANCE_SUMMARY", "Attendance_Summary_Report_"),
+                ["dv2-month-wise"] = ("USP_MONTH_WISE_ATTENDANCE_RPT", "MONTH_WISE", "Month_Wise_Attendance_Report_"),
+                ["dv2-day-wise"] = ("USP_DAY_WISE_ATTENDANCE_SUMMARY", "DAY_WISE", "Day_Wise_Attendance_Summary_"),
+                ["dv2-punches-range"] = ("USP_ATTENDANCE_PUNCHES_RANGE", "PUNCHES_RANGE", "Attendance_Punches_Range_"),
+            };
+
+        /// <summary>
+        /// Runs one of the DataV2 daily attendance procs (unchanged, via the linked server) and returns
+        /// it as .xlsx. The big ones are ~255k rows x 54-71 cols, so the sheet is written with a
+        /// streaming OpenXmlWriter into a temp file instead of building a ClosedXML workbook in memory.
+        /// Page-gated on /gap-reports (HR/admin roles only) because it carries every employee's punches.
+        /// </summary>
+        [HttpGet("ExportDataV2"), HRMSAPI.Extension.RequirePageAccess("/gap-reports")]
+        public async Task<IActionResult> ExportDataV2([FromQuery] string report)
+        {
+            if (string.IsNullOrWhiteSpace(report) || !DataV2Reports.TryGetValue(report, out var def))
+                return BadRequest("Unknown report.");
+
+            var tempPath = Path.Combine(Path.GetTempPath(), $"hrms_dv2_{Guid.NewGuid():N}.xlsx");
+            try
+            {
+                using (var conn = new SqlConnection(_config.GetConnectionString("DefaultConnection")))
+                {
+                    await conn.OpenAsync();
+
+                    // Day-wise: add TEMPORARY LOCATION (Employee Movement temporary transfers) in HRMS,
+                    // without touching the DataV2 proc.
+                    StreamingXlsx.ExtraColumn? extra = null;
+                    if (report.Equals("dv2-day-wise", StringComparison.OrdinalIgnoreCase))
+                        extra = await TemporaryLocationColumnAsync(conn);
+
+                    // def.Proc comes only from the fixed dictionary above (never from the request).
+                    using var cmd = new SqlCommand("EXEC " + DataV2LinkedServer + def.Proc, conn)
+                    {
+                        CommandType = CommandType.Text,
+                        CommandTimeout = 1200,
+                    };
+                    using var reader = await cmd.ExecuteReaderAsync();
+                    while (reader.FieldCount == 0 && await reader.NextResultAsync()) { }
+                    if (reader.FieldCount == 0)
+                        return BadRequest("The DataV2 report returned no data.");
+
+                    using var fs = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite);
+                    await StreamingXlsx.WriteAsync(fs, def.Sheet, reader, extra);
+                }
+
+                var stamp = DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd");   // procs run up to yesterday
+                var stream = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.DeleteOnClose);
+                return File(stream, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"{def.FilePrefix}{stamp}.xlsx");
+            }
+            catch (Exception ex)
+            {
+                try { if (System.IO.File.Exists(tempPath)) System.IO.File.Delete(tempPath); } catch { }
+                return BadRequest("DataV2 report failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// TEMP LOC CODE + TEMP LOCATION NAME columns for the Day-wise report: for each row (EMP CODE + AttendanceDate),
+        /// the store the employee was temporarily posted to through the Employee Movement module
+        /// (approved TEMPORARY location transfer -> its AssignLocationHistory posting, active, not deleted,
+        /// AssignedOnDate..ReleasedOnDate covering that day): store code + store name; blank if none.
+        /// Placed right after [STATS-OLD/NEW].
+        /// </summary>
+        private static async Task<StreamingXlsx.ExtraColumn> TemporaryLocationColumnAsync(SqlConnection conn)
+        {
+            // same window as the DataV2 procs: 26th of the cycle .. yesterday
+            var to = DateTime.Today.AddDays(-1);
+            var from = to.Day >= 26 ? new DateTime(to.Year, to.Month, 26) : new DateTime(to.Year, to.Month, 26).AddMonths(-1);
+
+            var postings = new Dictionary<string, List<(DateTime From, DateTime To, string Code, string Name)>>(StringComparer.OrdinalIgnoreCase);
+            using (var cmd = new SqlCommand(@"
+SELECT e.ECode, CAST(a.AssignedOnDate AS date) AS FromDt, CAST(a.ReleasedOnDate AS date) AS ToDt,
+       ISNULL(l.STCode, '') AS STCode, ISNULL(l.LocationName, '') AS LocationName
+FROM dbo.tblEmployeeMovementRequest r
+JOIN dbo.AssignLocationHistory a ON a.AssignLocationHistoryId = r.AssignLocationHistoryId
+JOIN dbo.tblEmployee e           ON e.EmployeeId = r.EmployeeId
+LEFT JOIN dbo.tblLocation l      ON l.LocationId = a.AssignedLocation
+WHERE r.LocationTransferType = 'TEMPORARY'
+  AND a.IsActive = 1 AND ISNULL(a.IsDeleted, 0) = 0
+  AND a.AssignedOnDate <= @To AND a.ReleasedOnDate >= @From", conn))
+            {
+                cmd.Parameters.Add(new SqlParameter("@From", SqlDbType.Date) { Value = from });
+                cmd.Parameters.Add(new SqlParameter("@To", SqlDbType.DateTime) { Value = to.AddDays(1).AddSeconds(-1) });
+                using var rd = await cmd.ExecuteReaderAsync();
+                while (await rd.ReadAsync())
+                {
+                    if (rd.IsDBNull(0) || rd.IsDBNull(1) || rd.IsDBNull(2)) continue;
+                    var ecode = rd.GetString(0).Trim();
+                    if (!postings.TryGetValue(ecode, out var list)) postings[ecode] = list = new();
+                    list.Add((rd.GetDateTime(1), rd.GetDateTime(2), rd.GetString(3).Trim(), rd.GetString(4).Trim()));
+                }
+            }
+
+            int ecodeCol = -1, dateCol = -1;
+            return new StreamingXlsx.ExtraColumn(new[] { "TEMP LOC CODE", "TEMP LOCATION NAME" }, "STATS-OLD/NEW", r =>
+            {
+                if (postings.Count == 0) return null;
+                if (ecodeCol < 0)
+                {
+                    ecodeCol = r.GetOrdinal("EMP CODE");
+                    dateCol = r.GetOrdinal("AttendanceDate");
+                }
+                if (r.IsDBNull(ecodeCol) || r.IsDBNull(dateCol)) return null;
+                var ecode = Convert.ToString(r.GetValue(ecodeCol))?.Trim();
+                if (string.IsNullOrEmpty(ecode) || !postings.TryGetValue(ecode, out var list)) return null;
+                var day = Convert.ToDateTime(r.GetValue(dateCol)).Date;
+                foreach (var p in list)
+                    if (day >= p.From && day <= p.To) return new string?[] { p.Code, p.Name };
+                return null;
+            });
         }
 
         /// <summary>Runs the selected report's stored proc and streams it back as an .xlsx file.</summary>

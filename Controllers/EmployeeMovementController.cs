@@ -1138,13 +1138,27 @@ WHERE a.DepartmentId = @D AND a.IsActive = 1";
         // A Head Office Transferring / Receiving HOD step of a department with more than one HOD can be
         // approved by ANY of its active HODs: adds "CurrentAltApprovers" (E-codes) and
         // "CurrentAltApproverNames" ("NAME-ECODE") to each row whose current step is such a step.
+        // The final HR Head step (10-Dec-2026): besides its configured approver, ANY active HOD of the
+        // HR department (HOD 1 / 2 / 3 in the Department HOD tab) may approve it.
         private static void AttachAltApprovers(SqlConnection conn, SqlTransaction? tx, IEnumerable<Dictionary<string, object?>> rows)
         {
-            var list = rows.Where(r => r != null && (r["CurrentStepCode"] as string) is "LOC_RELEASE" or "LOC_RECEIVE").ToList();
+            var list = rows.Where(r => r != null && (r["CurrentStepCode"] as string) is "LOC_RELEASE" or "LOC_RECEIVE" or "HR_HEAD").ToList();
             if (list.Count == 0 || !HasAdditionalHodTable(conn, tx)) return;
             var cache = new Dictionary<int, List<(int slot, string? ecode, bool active)>>();
+            List<string>? hrHeads = null;
             foreach (var r in list)
             {
+                if ((r["CurrentStepCode"] as string) == "HR_HEAD")
+                {
+                    hrHeads ??= HrDepartmentHodEcodes(conn, tx);
+                    string cfg = (r["CurrentApproverEcode"] as string ?? string.Empty).Trim().ToUpperInvariant();
+                    var heads = (cfg.Length > 0 ? new[] { cfg } : Array.Empty<string>()).Concat(hrHeads).Distinct().ToList();
+                    if (heads.Count < 2) continue;
+                    r["CurrentAltApprovers"] = heads;
+                    r["CurrentAltApproverNames"] = string.Join(" / ", heads.Select(e =>
+                        $"{string.Join(' ', (EmployeeName(conn, tx, e) ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries))}-{e}"));
+                    continue;
+                }
                 bool receive = (r["CurrentStepCode"] as string) == "LOC_RECEIVE";
                 string st = ((receive ? r["ToStCode"] : r["FromStCode"]) as string ?? string.Empty).Trim();
                 if (!st.StartsWith("RH", StringComparison.OrdinalIgnoreCase)) continue;   // store: Cluster Manager, single approver
@@ -1158,6 +1172,17 @@ WHERE a.DepartmentId = @D AND a.IsActive = 1";
                 r["CurrentAltApproverNames"] = string.Join(" / ", active.Select(e =>
                     $"{string.Join(' ', (EmployeeName(conn, tx, e) ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries))}-{e}"));
             }
+        }
+
+        // Active HODs (slots 1-3) of the HR department(s), resolved by name since ids differ dev vs prod.
+        private static List<string> HrDepartmentHodEcodes(SqlConnection conn, SqlTransaction? tx)
+        {
+            var ids = Query(conn, tx, "SELECT DepartmentId, DepartmentName FROM dbo.tblDepartment")
+                .Where(d => IsMultiHodDepartment(d["DepartmentName"] as string))
+                .Select(d => AsInt(d["DepartmentId"]));
+            return ids.SelectMany(id => DepartmentHodEcodes(conn, tx, id))
+                .Where(h => h.active && !string.IsNullOrEmpty(h.ecode))
+                .Select(h => h.ecode!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         // ---------------------------------------------------------------- rules

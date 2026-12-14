@@ -3811,6 +3811,33 @@ namespace HRMSAPI.Implementation
                             }
                         }
 
+                        // Separation Type (Resignation / Absconding / Blacklist / Termination) + reason for
+                        // inactive employees -- same rule as the Employee Master export. Read-only.
+                        if (employees.Count > 0)
+                        {
+                            var sepMap = new Dictionary<long, (string? Type, string? Reason)>();
+                            using (var cmdSep = connection.CreateCommand())
+                            {
+                                cmdSep.CommandText = InactivationTypeSql.Query;
+                                cmdSep.CommandTimeout = 0;
+                                using var rdr = await cmdSep.ExecuteReaderAsync();
+                                while (await rdr.ReadAsync())
+                                {
+                                    if (rdr.IsDBNull(4)) continue;
+                                    sepMap[Convert.ToInt64(rdr.GetValue(4))] =
+                                        (rdr.IsDBNull(1) ? null : rdr.GetString(1), rdr.IsDBNull(2) ? null : rdr.GetString(2));
+                                }
+                            }
+                            foreach (var e in employees)
+                            {
+                                if (e.EmployeeId > 0 && sepMap.TryGetValue(e.EmployeeId, out var sep))
+                                {
+                                    e.SeparationType = sep.Type;
+                                    e.SeparationReason = sep.Reason;
+                                }
+                            }
+                        }
+
                         // Retrieve Output Parameters
                         long totalCount = Convert.ToInt64(totalEmployeesParam.Value);
                         int currentPageNumber = Convert.ToInt32(currentPageNumberParam.Value);
